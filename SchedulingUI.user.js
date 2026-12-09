@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      24.0
+// @version      24.1
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -228,38 +228,20 @@ async function initBogyoSprReference() {
                 const cells = row.querySelectorAll('td');
                 return normalizeDateKey(cells[dateIndex]?.textContent) === normalizeDateKey(targetDate);
             });
-            observedSprStations = Array.from(new Set(dateRows.map(row => {
+            const pageStations = dateRows.map(row => {
                 const cells = row.querySelectorAll('td');
                 return normalizeText(cells[stationIndex]?.textContent).toUpperCase();
-            }).filter(Boolean)));
+            }).filter(Boolean);
+            observedSprStations = Array.from(new Set(observedSprStations.concat(pageStations)));
             const matchingRows = dateRows.filter(row => {
                 const cells = row.querySelectorAll('td');
                 return normalizeText(cells[stationIndex]?.textContent).toUpperCase() === targetNode;
             });
-            if (matchingRows.length) {
-                return { matchingRows, cycleIndex, serviceIndex, sprIndex };
-            }
+            return { table, matchingRows, cycleIndex, serviceIndex, sprIndex };
         }
         return null;
     };
-
-    try {
-        await prepareBogyoSprView();
-        const startedAt = Date.now();
-        let tableInfo = null;
-        while (Date.now() - startedAt < 60000) {
-            tableInfo = readSprTable();
-            if (tableInfo) break;
-            await sleep(250);
-        }
-        if (!tableInfo) {
-            const observed = observedSprStations.length ? '（表のStation: ' + observedSprStations.join(', ') + '）' : '';
-            throw new Error('OFD Date「' + targetDate + '」・Station「' + targetNode + '」のSPR行が見つかりませんでした' + observed);
-        }
-
-        await sleep(500);
-        tableInfo = readSprTable() || tableInfo;
-        const values = {};
+    const appendSprValues = (tableInfo, values) => {
         tableInfo.matchingRows.forEach(row => {
             const cells = row.querySelectorAll('td');
             const cycle = normalizeText(cells[tableInfo.cycleIndex]?.textContent).toUpperCase();
@@ -280,8 +262,50 @@ async function initBogyoSprReference() {
             if (!values[cycle]) values[cycle] = {};
             values[cycle][type] = spr;
         });
+    };
+    const collectSprValuesAcrossPages = async () => {
+        const firstTableInfo = await waitFor(() => readSprTable(), 60000, 250);
+        if (!firstTableInfo) throw new Error('OFD Date・Cycle Name・Service Type・SPR列を持つ表が見つかりませんでした');
 
-        if (!Object.keys(values).length) throw new Error('Van・Car・DSPに対応するSPRデータが見つかりませんでした');
+        const values = {};
+        const selectionRoot = firstTableInfo.table.closest('[data-selection-root="true"]');
+        const getPageButtons = () => selectionRoot
+            ? Array.from(selectionRoot.querySelectorAll('button[aria-label]')).filter(button => /^\d+$/.test(button.getAttribute('aria-label') || ''))
+            : [];
+        const pageNumbers = Array.from(new Set(getPageButtons().map(button => Number(button.getAttribute('aria-label')))))
+            .filter(Number.isFinite)
+            .sort((a, b) => a - b);
+
+        if (!pageNumbers.length) {
+            appendSprValues(firstTableInfo, values);
+            return values;
+        }
+
+        for (const pageNumber of pageNumbers) {
+            let pageButton = getPageButtons().find(button => Number(button.getAttribute('aria-label')) === pageNumber);
+            if (!pageButton) continue;
+            if (pageButton.getAttribute('aria-current') !== 'true') {
+                clickLikeUser(pageButton);
+                const selectedPage = await waitFor(() => {
+                    pageButton = getPageButtons().find(button => Number(button.getAttribute('aria-label')) === pageNumber);
+                    return pageButton && pageButton.getAttribute('aria-current') === 'true' ? pageButton : null;
+                }, 10000);
+                if (!selectedPage) throw new Error('BOGYO表の' + pageNumber + 'ページ目を開けませんでした');
+                await sleep(700);
+            }
+            const tableInfo = await waitFor(() => readSprTable(), 10000, 200);
+            if (tableInfo) appendSprValues(tableInfo, values);
+        }
+        return values;
+    };
+
+    try {
+        await prepareBogyoSprView();
+        const values = await collectSprValuesAcrossPages();
+        if (!Object.keys(values).length) {
+            const observed = observedSprStations.length ? '（表のStation: ' + observedSprStations.join(', ') + '）' : '';
+            throw new Error('OFD Date「' + targetDate + '」・Station「' + targetNode + '」のVan・Car・DSP SPRが見つかりませんでした' + observed);
+        }
         GM_setValue(resultStorageKey, JSON.stringify({
             requestId,
             date: targetDate,
