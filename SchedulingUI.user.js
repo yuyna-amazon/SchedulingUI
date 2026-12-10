@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      24.1
+// @version      24.2
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -4794,7 +4794,7 @@ function newFunction() {
             if (!document.getElementById('dsp-spinner-style')) {
                 const style = document.createElement('style');
                 style.id = 'dsp-spinner-style';
-                style.textContent = 'input[id^="mult-"]::-webkit-inner-spin-button,input[id^="mult-"]::-webkit-outer-spin-button,input[id^="bogyo-spr-"]::-webkit-inner-spin-button,input[id^="bogyo-spr-"]::-webkit-outer-spin-button,input[id^="cvp-SSD_"]::-webkit-inner-spin-button,input[id^="cvp-SSD_"]::-webkit-outer-spin-button,.sprcalc-spr-cell::-webkit-inner-spin-button,.sprcalc-spr-cell::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}input[id^="mult-"],input[id^="bogyo-spr-"],input[id^="cvp-SSD_"],.sprcalc-spr-cell{-moz-appearance:textfield;}.sprcalc-spr-cell{margin:0!important;box-sizing:border-box!important;min-height:0!important;border:none!important;box-shadow:none!important;}.sprcalc-spr-cell:focus{outline:1px solid #FF8A65;outline-offset:-1px;}';
+                style.textContent = 'input[id^="mult-"]::-webkit-inner-spin-button,input[id^="mult-"]::-webkit-outer-spin-button,input[id^="bogyo-spr-"]::-webkit-inner-spin-button,input[id^="bogyo-spr-"]::-webkit-outer-spin-button,input[id^="cvp-SSD_"]::-webkit-inner-spin-button,input[id^="cvp-SSD_"]::-webkit-outer-spin-button,.sprcalc-spr-cell::-webkit-inner-spin-button,.sprcalc-spr-cell::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}input[id^="soft-adj-"]::-webkit-inner-spin-button{margin:0 0 0 -4px;width:8px;transform:scaleX(.5);transform-origin:right center;}input[id^="mult-"],input[id^="bogyo-spr-"],input[id^="cvp-SSD_"],.sprcalc-spr-cell{-moz-appearance:textfield;}.sprcalc-spr-cell{margin:0!important;box-sizing:border-box!important;min-height:0!important;border:none!important;box-shadow:none!important;}.sprcalc-spr-cell:focus{outline:1px solid #FF8A65;outline-offset:-1px;}';
                 document.head.appendChild(style);
             }
 
@@ -4813,7 +4813,9 @@ function newFunction() {
             const hasStandardParcel = currentTimeDataList.some(td =>
                 String(td.serviceType || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase() === 'standard parcel'
             );
-            const sprInputGridColumns = '54px repeat(' + (hasStandardParcel ? 6 : 5) + ',minmax(0,1fr))';
+            const sprInputGridColumns = hasStandardParcel
+                ? '54px repeat(5,minmax(0,1fr)) 56px'
+                : '54px repeat(4,minmax(0,1fr)) 56px';
             let sprInputRows = '';
             for (let si = 0; si < getActivePrimaryCycleKeys().length; si++) {
                 const sk2 = getActivePrimaryCycleKeys()[si];
@@ -4833,7 +4835,7 @@ function newFunction() {
                     '<input type="number" id="adj-' + sk2 + '" value="' + (adjustments[sk2] || 0) + '" step="1" min="-999" max="999"' +
                     ' style="width:100%;padding:4px;border:2px solid #ffcdd2;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#f44336;font-weight:bold;" />' +
                     '<input type="number" id="soft-adj-' + sk2 + '" value="' + (softAdjustments[sk2] || 0) + '" step="1" min="-999" max="999"' +
-                    ' style="width:100%;padding:4px;border:1px solid #90CAF9;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#2196F3;font-weight:bold;" />' +
+                    ' style="width:100%;padding:4px 1px;border:1px solid #90CAF9;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#2196F3;font-weight:bold;" />' +
                     '</div>';
             }
 
@@ -5041,7 +5043,7 @@ function newFunction() {
 
             // 左パネル
             const leftPanel = document.createElement('div');
-            leftPanel.style.cssText = 'width:' + (hasStandardParcel ? 390 : 335) + 'px;min-width:' + (hasStandardParcel ? 390 : 335) + 'px;padding:6px 8px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
+            leftPanel.style.cssText = 'width:' + (hasStandardParcel ? 398 : 343) + 'px;min-width:' + (hasStandardParcel ? 398 : 343) + 'px;padding:6px 8px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
             leftPanel.innerHTML =
                 '<div style="display:flex;align-items:baseline;justify-content:center;gap:8px;margin-bottom:8px;padding:12px 0 14px;border-bottom:2px solid #e3f2fd;">' +
                 '<span style="font-size:22px;font-weight:bold;color:#333;">' + formatSelectedDateLabel() + '</span>' +
