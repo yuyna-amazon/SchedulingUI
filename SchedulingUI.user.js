@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      24.4
+// @version      24.5
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -1752,7 +1752,8 @@ function newFunction() {
                 ? overrides.__cvpCycleEnabled
                 : CVP_CYCLE_ENABLED_DEFAULTS;
             const bogyoAcceptedSoft = getBogyoAcceptedSoftForCycle(sk, multiplier);
-            const normalBaseSoft = (bogyoAcceptedSoft === null ? baseValue * multiplier : bogyoAcceptedSoft) + buffer * multiplier;
+            const bufferSpr = getBogyoBufferSprForCycle(sk, multiplier);
+            const normalBaseSoft = (bogyoAcceptedSoft === null ? baseValue * multiplier : bogyoAcceptedSoft) + buffer * bufferSpr;
             if (!cvpFixedMode && (sk === 'SSD_C1' || sk === 'SSD_C3')) return 0;
             if (subtract && cvpFixedMode && CVP_CYCLE_KEYS.includes(sk) && cvpCycleEnabled[sk] === false) {
                 const baseSoft = normalBaseSoft;
@@ -1766,7 +1767,7 @@ function newFunction() {
                         const baseRaw = overrides['SSD_C1_1'] !== undefined ? overrides['SSD_C1_1'] : baseValue;
                         const base = capFixedInput('SSD_1', baseRaw, ssdData, allMultipliers);
                         const maxSoft = getFixedInputMax('SSD_1', ssdData, allMultipliers);
-                        const baseSoft = base + buffer * multiplier;
+                        const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
                     } else {
@@ -1782,7 +1783,7 @@ function newFunction() {
                         const baseRaw = overrides['SSD_C1_1B'] !== undefined ? overrides['SSD_C1_1B'] : baseValue;
                         const base = capFixedInput('SSD_1_B', baseRaw, ssdData, allMultipliers);
                         const maxSoft = getFixedInputMax('SSD_1_B', ssdData, allMultipliers);
-                        const baseSoft = base + buffer * multiplier;
+                        const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
                     } else {
@@ -1798,7 +1799,7 @@ function newFunction() {
                         const baseRaw = overrides['SSD_C3_3B'] !== undefined ? overrides['SSD_C3_3B'] : baseValue;
                         const base = capFixedInput('SSD_3_B', baseRaw, ssdData, allMultipliers);
                         const maxSoft = getFixedInputMax('SSD_3_B', ssdData, allMultipliers);
-                        const baseSoft = base + buffer * multiplier;
+                        const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
                     } else {
@@ -1814,7 +1815,7 @@ function newFunction() {
                         const baseRaw = overrides['SSD_C3_4'] !== undefined ? overrides['SSD_C3_4'] : baseValue;
                         const base = capFixedInput('SSD_4', baseRaw, ssdData, allMultipliers);
                         const maxSoft = getFixedInputMax('SSD_4', ssdData, allMultipliers);
-                        const baseSoft = base + buffer * multiplier;
+                        const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
                     } else {
@@ -1939,6 +1940,18 @@ function newFunction() {
             return usedBogyoSpr ? Math.round(total) : null;
         };
 
+        // 左パネルのBufferは、BOGYO ON時だけ同CycleのVan SPRを使う。
+        // Van SPRが未取得なら従来のCycle SPRへフォールバックする。
+        const getBogyoBufferSprForCycle = (cycle, fallbackSpr) => {
+            if (!getBogyoSprApplyEnabled()) return fallbackSpr;
+            const cycleSpr = getCurrentBogyoSprValues()[cycle];
+            if (!cycleSpr || typeof cycleSpr !== 'object') return fallbackSpr;
+            const rawVanSpr = cycleSpr.van;
+            if (rawVanSpr === undefined || rawVanSpr === null || rawVanSpr === '') return fallbackSpr;
+            const vanSpr = Number(rawVanSpr);
+            return Number.isFinite(vanSpr) ? vanSpr : fallbackSpr;
+        };
+
         const getSSDMultipliers = () => getStorage(
             getModeStorageKey('dsp-ssd-multipliers', 'dsp-ssdf-multipliers'),
             isEightSectorMode() ? SSDF_DEFAULTS : SSD_DEFAULTS
@@ -2011,9 +2024,6 @@ function newFunction() {
             return caps;
         };
         const get1B3BFixedMode = () => true;
-        // SPR算出パネルの開閉状態（再描画をまたいで保持）
-        const getSprCalcPanelOpen = () => getStorage('dsp-spr-calc-open', false);
-        const saveSprCalcPanelOpen = (v) => setStorage('dsp-spr-calc-open', !!v);
         // Fillダウンロードの取得日数（前回入力値を保持）
         const getFillDays = () => {
             const n = parseInt(getStorage('dsp-fill-days', String(FILL_DAYS_DEFAULT)), 10);
@@ -4776,7 +4786,12 @@ function newFunction() {
         // =====================================================
         const renderUIInternal = () => {
             // 同じidの要素が複数残っていても全て消す（二重表示防止）
-            document.querySelectorAll('#dsp-main-box').forEach(el => el.remove());
+            const existingMainBoxes = Array.from(document.querySelectorAll('#dsp-main-box'));
+            const hadVisibleMainBox = existingMainBoxes.some(el => getComputedStyle(el).visibility !== 'hidden');
+            existingMainBoxes.forEach(el => {
+                if (typeof el.__dspLayoutCleanup === 'function') el.__dspLayoutCleanup();
+                el.remove();
+            });
             document.querySelectorAll('#dsp-spinner-style').forEach(el => el.remove());
 
             if (!document.getElementById('dsp-spinner-style')) {
@@ -5027,7 +5042,7 @@ function newFunction() {
             const box = document.createElement('div');
             box.id = 'dsp-main-box';
             // align-items:stretch で各パネルの高さを最も高いパネルに揃える（境界線も揃う）
-            box.style.cssText = 'position:fixed;bottom:20px;right:5px;display:flex;align-items:stretch;background:#fff;border:2px solid #4CAF50;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,0.1);z-index:9999;font-size:12px;';
+            box.style.cssText = 'position:relative;visibility:' + (hadVisibleMainBox ? 'visible' : 'hidden') + ';display:flex;align-items:stretch;width:max-content;max-width:none;margin:8px 0;background:#fff;border:2px solid #4CAF50;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,0.1);overflow:visible;box-sizing:border-box;z-index:9999;font-size:12px;';
 
             // 左パネル
             const leftPanel = document.createElement('div');
@@ -5052,11 +5067,10 @@ function newFunction() {
 
                 (isEightSectorMode() ? '' : '<div style="margin-top:8px;padding-top:4px;border-top:2px solid #e3f2fd;">' + c1c3InputHtml + '</div>') +
                 '<div style="margin-top:8px;padding-top:4px;border-top:2px solid #e3f2fd;">' +
-                '<div style="display:grid;grid-template-columns:1fr 64px auto auto;gap:8px;align-items:end;">' +
-                '<button id="spr-calc-btn" style="height:31px;padding:0 4px;background:#00897B;color:white;border:none;border-radius:4px;cursor:pointer;font-size:11px;font-weight:bold;box-sizing:border-box;line-height:1;white-space:nowrap;">SPR算出</button>' +
+                '<div style="display:flex;gap:8px;align-items:end;">' +
                 '<button id="bogyo-spr-apply-toggle" type="button" aria-pressed="' + (bogyoSprApplyOn ? 'true' : 'false') + '"' +
                 ' style="width:64px;height:31px;padding:0 3px;background:' + (bogyoSprApplyOn ? '#43A047' : '#EF5350') + ';color:white;border:none;border-radius:4px;cursor:pointer;font-size:8px;font-weight:bold;box-sizing:border-box;line-height:11px;text-align:center;">BOGYO SPR<br>' + (bogyoSprApplyOn ? 'ON' : 'OFF') + '</button>' +
-                '<div style="text-align:left;">' +
+                '<div style="margin-left:auto;text-align:left;">' +
                 '<div style="font-weight:bold;color:#2196F3;font-size:13px;margin-bottom:6px;">全Soft調整</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;">' +
                 '<input type="number" id="soft-pct-input" value="' + pct + '" step="1" min="-100" max="200"' +
@@ -5165,13 +5179,11 @@ function newFunction() {
                 });
             };
 
-            // Adjust 列（+ Adjustクリア）は SPR算出パネルが開いているときだけ出力する
+            // SPR算出パネルは常時表示のため、Adjust列も常時出力する。
             const renderTimePanel = function (scrollTop) {
-                const showAdjust = getSprCalcPanelOpen();
-                rightPanel.innerHTML = buildTimePanelHtml(showAdjust);
-                const w = showAdjust ? 470 : 420;
-                rightPanel.style.width = w + 'px';
-                rightPanel.style.minWidth = w + 'px';
+                rightPanel.innerHTML = buildTimePanelHtml(true);
+                rightPanel.style.width = '470px';
+                rightPanel.style.minWidth = '470px';
                 bindTimePanelEvents();
                 if (Number.isFinite(scrollTop)) rightPanel.scrollTop = scrollTop;
             };
@@ -5189,7 +5201,6 @@ function newFunction() {
                 '<div style="display:flex;align-items:center;gap:8px;">' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="required"' + (sprBasis === 'required' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />必須</label>' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="accepted"' + (sprBasis === 'accepted' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />受諾</label>' +
-                '<button id="spr-calc-close" style="background:none;border:none;font-size:16px;color:#999;cursor:pointer;line-height:1;padding:0 2px;">×</button>' +
                 '</div>' +
                 '</div>' +
                 '<div id="spr-calc-body"></div>';
@@ -5201,20 +5212,6 @@ function newFunction() {
 
             const sprCalcBody = sprCalcPanel.querySelector('#spr-calc-body');
 
-            let sprCalcOpen = getSprCalcPanelOpen();
-            const applySprCalcVisibility = () => { sprCalcPanel.style.display = sprCalcOpen ? '' : 'none'; };
-            applySprCalcVisibility();
-
-            const setSprCalcOpen = (open) => {
-                sprCalcOpen = !!open;
-                saveSprCalcPanelOpen(sprCalcOpen);
-                applySprCalcVisibility();
-                renderTimePanel();
-            };
-
-            leftPanel.querySelector('#spr-calc-btn')?.addEventListener('click', function () {
-                setSprCalcOpen(!sprCalcOpen);
-            });
             leftPanel.querySelector('#bogyo-spr-apply-toggle')?.addEventListener('click', function () {
                 const next = !getBogyoSprApplyEnabled();
                 saveBogyoSprApplyEnabled(next);
@@ -5222,9 +5219,6 @@ function newFunction() {
                 this.innerHTML = 'BOGYO SPR<br>' + (next ? 'ON' : 'OFF');
                 this.style.background = next ? '#43A047' : '#EF5350';
                 refreshCycleValues();
-            });
-            sprCalcPanel.querySelector('#spr-calc-close')?.addEventListener('click', function () {
-                setSprCalcOpen(false);
             });
             sprCalcPanel.querySelectorAll('input[name="spr-calc-basis"]').forEach(function (radio) {
                 radio.addEventListener('change', function () {
@@ -5261,7 +5255,6 @@ function newFunction() {
             toggleBtn.id = 'dsp-toggle-btn';
             toggleBtn.textContent = '×';
             toggleBtn.style.cssText = 'position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;min-width:24px;height:20px;padding:0;background:none;border:none;font-size:14px;cursor:pointer;color:#999;font-weight:bold;line-height:20px;box-sizing:border-box;z-index:1;';
-            box.style.position = 'fixed';
             box.appendChild(toggleBtn);
 
             // ×ボタンの左隣にバージョン表示
@@ -5271,9 +5264,50 @@ function newFunction() {
             versionLabel.style.cssText = 'position:absolute;top:8px;right:36px;display:flex;align-items:center;height:20px;font-size:12px;color:#999;font-weight:bold;line-height:20px;z-index:1;pointer-events:none;';
             box.appendChild(versionLabel);
 
-            document.body.appendChild(box);
+            // 日付バーの下、ページセレクターの直前へ通常フローで配置する。
+            const pageSelector = document.querySelector('.pageSelector');
+            const datebar = document.getElementById('datebar');
+            if (pageSelector && pageSelector.parentNode) {
+                pageSelector.parentNode.insertBefore(box, pageSelector);
+            } else if (datebar && datebar.parentNode) {
+                datebar.parentNode.insertBefore(box, datebar.nextSibling);
+            } else {
+                document.body.appendChild(box);
+            }
 
             var isHidden = false;
+
+            // .pageSelector の幅へUI全体を同率で拡大・縮小する。
+            const syncBoxScaleToPageSelector = () => {
+                const target = document.querySelector('.pageSelector');
+                if (!target) return;
+                const targetWidth = target.getBoundingClientRect().width;
+                if (targetWidth <= 0) return;
+                if (isHidden) {
+                    box.style.zoom = '1';
+                    box.style.width = targetWidth + 'px';
+                    box.style.maxWidth = targetWidth + 'px';
+                    return;
+                }
+                box.style.zoom = '1';
+                const naturalWidth = box.getBoundingClientRect().width;
+                if (naturalWidth <= 0) return;
+                box.style.zoom = String(targetWidth / naturalWidth);
+            };
+            let pageSelectorResizeObserver = null;
+            let revealFrameId = 0;
+            if (pageSelector && typeof ResizeObserver !== 'undefined') {
+                pageSelectorResizeObserver = new ResizeObserver(syncBoxScaleToPageSelector);
+                pageSelectorResizeObserver.observe(pageSelector);
+            }
+            window.addEventListener('resize', syncBoxScaleToPageSelector, { passive: true });
+            box.__dspLayoutCleanup = () => {
+                if (pageSelectorResizeObserver) pageSelectorResizeObserver.disconnect();
+                if (revealFrameId) cancelAnimationFrame(revealFrameId);
+                window.removeEventListener('resize', syncBoxScaleToPageSelector);
+            };
+            syncBoxScaleToPageSelector();
+
             var hideUI = function () {
                 sprCalcPanel.style.display = 'none';
                 leftPanel.style.display = 'none';
@@ -5282,8 +5316,13 @@ function newFunction() {
                 box.style.border = 'none';
                 box.style.boxShadow = 'none';
                 box.style.background = 'transparent';
-                box.style.bottom = 'auto';
-                box.style.top = '10px';
+                box.style.zoom = '1';
+                const restoreTarget = document.querySelector('.pageSelector');
+                const restoreWidth = restoreTarget ? restoreTarget.getBoundingClientRect().width : 0;
+                box.style.width = restoreWidth > 0 ? restoreWidth + 'px' : '100%';
+                box.style.maxWidth = box.style.width;
+                box.style.minHeight = '36px';
+                box.style.overflow = 'visible';
                 toggleBtn.textContent = 'Cap計算';
                 toggleBtn.style.fontSize = '12px';
                 toggleBtn.style.height = 'auto';
@@ -5298,15 +5337,18 @@ function newFunction() {
                 isHidden = true;
             };
             var showUI = function () {
-                applySprCalcVisibility();
+                sprCalcPanel.style.display = '';
                 leftPanel.style.display = '';
                 midPanel.style.display = '';
                 rightPanel.style.display = '';
                 box.style.border = '2px solid #4CAF50';
                 box.style.boxShadow = '0 2px 10px rgba(0,0,0,0.1)';
                 box.style.background = '#fff';
-                box.style.top = 'auto';
-                box.style.bottom = '20px';
+                box.style.zoom = '1';
+                box.style.width = 'max-content';
+                box.style.maxWidth = 'none';
+                box.style.minHeight = '';
+                box.style.overflow = 'visible';
                 toggleBtn.textContent = '×';
                 toggleBtn.style.fontSize = '14px';
                 toggleBtn.style.height = '20px';
@@ -5319,6 +5361,7 @@ function newFunction() {
                 toggleBtn.style.whiteSpace = '';
                 versionLabel.style.display = '';
                 isHidden = false;
+                syncBoxScaleToPageSelector();
             };
             toggleBtn.addEventListener('click', function () {
                 if (isHidden) { showUI(); } else { hideUI(); }
@@ -5352,6 +5395,38 @@ function newFunction() {
             };
 
             syncPanelHeights();
+
+            if (hadVisibleMainBox) {
+                // 表示済みUIの更新は同じ描画処理内で完了させ、点滅を発生させない。
+                syncBoxScaleToPageSelector();
+                box.style.visibility = 'visible';
+            } else {
+                // 初回だけ、ページ側の横幅が安定するまで中間サイズを表示しない。
+                let lastInitialWidth = -1;
+                let stableInitialFrames = 0;
+                let initialLayoutChecks = 0;
+                const revealWhenLayoutStable = () => {
+                    if (!box.isConnected) return;
+                    const target = document.querySelector('.pageSelector');
+                    const currentWidth = target ? target.getBoundingClientRect().width : 0;
+                    initialLayoutChecks++;
+                    if (currentWidth > 0 && Math.abs(currentWidth - lastInitialWidth) < 0.5) {
+                        stableInitialFrames++;
+                    } else {
+                        stableInitialFrames = 0;
+                    }
+                    lastInitialWidth = currentWidth;
+                    syncBoxScaleToPageSelector();
+                    syncPanelHeights();
+                    if (stableInitialFrames >= 2 || initialLayoutChecks >= 30) {
+                        box.style.visibility = 'visible';
+                        revealFrameId = 0;
+                        return;
+                    }
+                    revealFrameId = requestAnimationFrame(revealWhenLayoutStable);
+                };
+                revealFrameId = requestAnimationFrame(revealWhenLayoutStable);
+            }
 
             // ---- イベント登録 ----
             getActivePrimaryCycleKeys().forEach(function (ssd) {
