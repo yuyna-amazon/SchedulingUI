@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      25.0
+// @version      25.1
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -1567,9 +1567,9 @@ function newFunction() {
 
         // === Daily SPR設定テンプレート（Amazon Drive） ===
         const SPR_TEMPLATE_NAME = 'Daily SPR設定.xlsx';
-        const SPR_TEMPLATE_URL = 'https://drive.corp.amazon.com/view/yuyna@/Daily%20SPR%E8%A8%AD%E5%AE%9A.xlsx?download=true';
+        const SPR_TEMPLATE_URL = 'https://drive.corp.amazon.com/documents/yuyna@/Daily%20SPR%E8%A8%AD%E5%AE%9A.xlsx';
         const SPR_TEMPLATE_8_NAME = 'Daily SPR設定_8Sector.xlsx';
-        const SPR_TEMPLATE_8_URL = 'https://drive.corp.amazon.com/documents/yuyna@/Daily%20SPR%E8%A8%AD%E5%AE%9A_8Sector.xlsx';
+        const SPR_TEMPLATE_8_URL = 'https://drive.corp.amazon.com/documents/yuyna@/Daily%20SPR%E8%A8%AD%E5%AE%9A_8sector.xlsx';
 
         // === Cap Set Fileテンプレート ===
         const BOGYO_CAP_SET_URL = 'https://bogyov2.harmony.a2z.com/ssd-updates';
@@ -1873,28 +1873,29 @@ function newFunction() {
 
         const getCycleMultiplier = (sk, multipliers) => (sk === 'SSD_C1' || sk === 'SSD_C3') ? 1 : (multipliers[sk] || 1);
 
-        // 入力値固定モードで、入力値が「受諾 × SPR」を超えないようにする上限
-        const getFixedInputMax = (dataKey, ssdData, multipliers) => {
-            const accepted = ssdData && ssdData[dataKey] ? ssdData[dataKey].accepted : 0;
+        // 入力値固定モードで、基準Block数 × SPRを超えないようにする上限
+        const getFixedInputMax = (dataKey, ssdData, multipliers, basis = 'accepted') => {
+            const data = ssdData && ssdData[dataKey] ? ssdData[dataKey] : {};
+            const blocks = basis === 'required' ? (Number(data.required) || 0) : (Number(data.accepted) || 0);
             const spr = multipliers ? (multipliers[dataKey] || 1) : 1;
-            const bogyoAcceptedSoft = getBogyoAcceptedSoftForCycle(dataKey, spr);
-            return Math.max(0, bogyoAcceptedSoft === null ? Math.round(accepted * spr) : bogyoAcceptedSoft);
+            const bogyoSoft = getBogyoSoftForCycle(dataKey, spr, basis);
+            return Math.max(0, bogyoSoft === null ? Math.round(blocks * spr) : bogyoSoft);
         };
 
-        const capFixedInput = (dataKey, value, ssdData, multipliers) => {
-            const max = getFixedInputMax(dataKey, ssdData, multipliers);
+        const capFixedInput = (dataKey, value, ssdData, multipliers, basis = 'accepted') => {
+            const max = getFixedInputMax(dataKey, ssdData, multipliers, basis);
             const v = Math.max(0, Number(value) || 0);
             return Math.min(v, max);
         };
 
-        const calculateCycleSoftBeforeGrocery = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers) => {
+        const calculateCycleSoftBeforeGrocery = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers, basis = 'accepted') => {
             const cvpFixedMode = CVP_FIXED_OVERRIDE_KEYS.every(k => overrides && overrides[k] !== undefined);
             const cvpCycleEnabled = overrides && overrides.__cvpCycleEnabled
                 ? overrides.__cvpCycleEnabled
                 : CVP_CYCLE_ENABLED_DEFAULTS;
-            const bogyoAcceptedSoft = getBogyoAcceptedSoftForCycle(sk, multiplier);
+            const bogyoSoft = getBogyoSoftForCycle(sk, multiplier, basis);
             const bufferSpr = getBogyoBufferSprForCycle(sk, multiplier);
-            const normalBaseSoft = (bogyoAcceptedSoft === null ? baseValue * multiplier : bogyoAcceptedSoft) + buffer * bufferSpr;
+            const normalBaseSoft = (bogyoSoft === null ? baseValue * multiplier : bogyoSoft) + buffer * bufferSpr;
             if (!cvpFixedMode && (sk === 'SSD_C1' || sk === 'SSD_C3')) return 0;
             if (subtract && cvpFixedMode && CVP_CYCLE_KEYS.includes(sk) && cvpCycleEnabled[sk] === false) {
                 const baseSoft = normalBaseSoft;
@@ -1906,8 +1907,8 @@ function newFunction() {
                     if (fixedMode) {
                         // 入力値固定：SSD_C1_1の値をベースにする（上限は SSD_1 の受諾×SPR）
                         const baseRaw = overrides['SSD_C1_1'] !== undefined ? overrides['SSD_C1_1'] : baseValue;
-                        const base = capFixedInput('SSD_1', baseRaw, ssdData, allMultipliers);
-                        const maxSoft = getFixedInputMax('SSD_1', ssdData, allMultipliers);
+                        const base = capFixedInput('SSD_1', baseRaw, ssdData, allMultipliers, basis);
+                        const maxSoft = getFixedInputMax('SSD_1', ssdData, allMultipliers, basis);
                         const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
@@ -1922,8 +1923,8 @@ function newFunction() {
                     if (fixedMode) {
                         // 入力値固定：SSD_C1_1Bの値をベースにする
                         const baseRaw = overrides['SSD_C1_1B'] !== undefined ? overrides['SSD_C1_1B'] : baseValue;
-                        const base = capFixedInput('SSD_1_B', baseRaw, ssdData, allMultipliers);
-                        const maxSoft = getFixedInputMax('SSD_1_B', ssdData, allMultipliers);
+                        const base = capFixedInput('SSD_1_B', baseRaw, ssdData, allMultipliers, basis);
+                        const maxSoft = getFixedInputMax('SSD_1_B', ssdData, allMultipliers, basis);
                         const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
@@ -1938,8 +1939,8 @@ function newFunction() {
                     if (fixedMode) {
                         // 入力値固定：SSD_C3_3Bの値をベースにする
                         const baseRaw = overrides['SSD_C3_3B'] !== undefined ? overrides['SSD_C3_3B'] : baseValue;
-                        const base = capFixedInput('SSD_3_B', baseRaw, ssdData, allMultipliers);
-                        const maxSoft = getFixedInputMax('SSD_3_B', ssdData, allMultipliers);
+                        const base = capFixedInput('SSD_3_B', baseRaw, ssdData, allMultipliers, basis);
+                        const maxSoft = getFixedInputMax('SSD_3_B', ssdData, allMultipliers, basis);
                         const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
@@ -1954,8 +1955,8 @@ function newFunction() {
                     if (fixedMode) {
                         // 入力値固定：SSD_C3_4の値をベースにする
                         const baseRaw = overrides['SSD_C3_4'] !== undefined ? overrides['SSD_C3_4'] : baseValue;
-                        const base = capFixedInput('SSD_4', baseRaw, ssdData, allMultipliers);
-                        const maxSoft = getFixedInputMax('SSD_4', ssdData, allMultipliers);
+                        const base = capFixedInput('SSD_4', baseRaw, ssdData, allMultipliers, basis);
+                        const maxSoft = getFixedInputMax('SSD_4', ssdData, allMultipliers, basis);
                         const baseSoft = base + buffer * bufferSpr;
                         const soft = applySoftAdjustment(applyPct(baseSoft, pct), softAdjust);
                         return Math.min(maxSoft, soft);
@@ -1969,19 +1970,21 @@ function newFunction() {
                 if (sk === 'SSD_C1') {
                     if (fixedMode) {
                         // (SSD_1の受諾×SPR_1 - SSD_1入力値) + (SSD_1_Bの受諾×SPR_1B - SSD_1B入力値) - CVP_Buffer×SPR
-                        const acc1 = ssdData && ssdData['SSD_1'] ? ssdData['SSD_1'].accepted : 0;
+                        const data1 = ssdData && ssdData['SSD_1'] ? ssdData['SSD_1'] : {};
+                        const blocks1 = basis === 'required' ? (Number(data1.required) || 0) : (Number(data1.accepted) || 0);
                         const spr1 = allMultipliers ? (allMultipliers['SSD_1'] || 1) : 1;
-                        const acc1B = ssdData && ssdData['SSD_1_B'] ? ssdData['SSD_1_B'].accepted : 0;
+                        const data1B = ssdData && ssdData['SSD_1_B'] ? ssdData['SSD_1_B'] : {};
+                        const blocks1B = basis === 'required' ? (Number(data1B.required) || 0) : (Number(data1B.accepted) || 0);
                         const spr1B = allMultipliers ? (allMultipliers['SSD_1_B'] || 1) : 1;
                         const ov = overrides || {};
                         const cycle1On = cvpCycleEnabled['SSD_1'] !== false;
                         const cycle1BOn = cvpCycleEnabled['SSD_1_B'] !== false;
-                        const bogyoSoft1 = getBogyoAcceptedSoftForCycle('SSD_1', spr1);
-                        const bogyoSoft1B = getBogyoAcceptedSoftForCycle('SSD_1_B', spr1B);
-                        const acceptedSoft1 = bogyoSoft1 === null ? Math.round(acc1 * spr1) : bogyoSoft1;
-                        const acceptedSoft1B = bogyoSoft1B === null ? Math.round(acc1B * spr1B) : bogyoSoft1B;
-                        const part1 = cycle1On ? Math.max(0, acceptedSoft1 - (ov['SSD_C1_1'] || 0)) : 0;
-                        const part2 = cycle1BOn ? Math.max(0, acceptedSoft1B - (ov['SSD_C1_1B'] || 0)) : 0;
+                        const bogyoSoft1 = getBogyoSoftForCycle('SSD_1', spr1, basis);
+                        const bogyoSoft1B = getBogyoSoftForCycle('SSD_1_B', spr1B, basis);
+                        const basisSoft1 = bogyoSoft1 === null ? Math.round(blocks1 * spr1) : bogyoSoft1;
+                        const basisSoft1B = bogyoSoft1B === null ? Math.round(blocks1B * spr1B) : bogyoSoft1B;
+                        const part1 = cycle1On ? Math.max(0, basisSoft1 - (ov['SSD_C1_1'] || 0)) : 0;
+                        const part2 = cycle1BOn ? Math.max(0, basisSoft1B - (ov['SSD_C1_1B'] || 0)) : 0;
                         const bufSub = (cycle1On ? Math.round((ov['CVP_BUF_1'] || 0) * spr1) : 0) +
                             (cycle1BOn ? Math.round((ov['CVP_BUF_1B'] || 0) * spr1B) : 0);
                         return Math.max(0, part1 + part2 + bufSub);
@@ -1993,19 +1996,21 @@ function newFunction() {
                 if (sk === 'SSD_C3') {
                     if (fixedMode) {
                         // (SSD_3_Bの受諾×SPR_3B - SSD_3B入力値) + (SSD_4の受諾×SPR_4 - SSD_4入力値) - CVP_Buffer×SPR
-                        const acc3B = ssdData && ssdData['SSD_3_B'] ? ssdData['SSD_3_B'].accepted : 0;
+                        const data3B = ssdData && ssdData['SSD_3_B'] ? ssdData['SSD_3_B'] : {};
+                        const blocks3B = basis === 'required' ? (Number(data3B.required) || 0) : (Number(data3B.accepted) || 0);
                         const spr3B = allMultipliers ? (allMultipliers['SSD_3_B'] || 1) : 1;
-                        const acc4 = ssdData && ssdData['SSD_4'] ? ssdData['SSD_4'].accepted : 0;
+                        const data4 = ssdData && ssdData['SSD_4'] ? ssdData['SSD_4'] : {};
+                        const blocks4 = basis === 'required' ? (Number(data4.required) || 0) : (Number(data4.accepted) || 0);
                         const spr4 = allMultipliers ? (allMultipliers['SSD_4'] || 1) : 1;
                         const ov = overrides || {};
                         const cycle3BOn = cvpCycleEnabled['SSD_3_B'] !== false;
                         const cycle4On = cvpCycleEnabled['SSD_4'] !== false;
-                        const bogyoSoft3B = getBogyoAcceptedSoftForCycle('SSD_3_B', spr3B);
-                        const bogyoSoft4 = getBogyoAcceptedSoftForCycle('SSD_4', spr4);
-                        const acceptedSoft3B = bogyoSoft3B === null ? Math.round(acc3B * spr3B) : bogyoSoft3B;
-                        const acceptedSoft4 = bogyoSoft4 === null ? Math.round(acc4 * spr4) : bogyoSoft4;
-                        const part1 = cycle3BOn ? Math.max(0, acceptedSoft3B - (ov['SSD_C3_3B'] || 0)) : 0;
-                        const part2 = cycle4On ? Math.max(0, acceptedSoft4 - (ov['SSD_C3_4'] || 0)) : 0;
+                        const bogyoSoft3B = getBogyoSoftForCycle('SSD_3_B', spr3B, basis);
+                        const bogyoSoft4 = getBogyoSoftForCycle('SSD_4', spr4, basis);
+                        const basisSoft3B = bogyoSoft3B === null ? Math.round(blocks3B * spr3B) : bogyoSoft3B;
+                        const basisSoft4 = bogyoSoft4 === null ? Math.round(blocks4 * spr4) : bogyoSoft4;
+                        const part1 = cycle3BOn ? Math.max(0, basisSoft3B - (ov['SSD_C3_3B'] || 0)) : 0;
+                        const part2 = cycle4On ? Math.max(0, basisSoft4 - (ov['SSD_C3_4'] || 0)) : 0;
                         const bufSub = (cycle3BOn ? Math.round((ov['CVP_BUF_3B'] || 0) * spr3B) : 0) +
                             (cycle4On ? Math.round((ov['CVP_BUF_4'] || 0) * spr4) : 0);
                         return Math.max(0, part1 + part2 + bufSub);
@@ -2020,9 +2025,9 @@ function newFunction() {
         };
 
         // Grocery対応Nodeでは、Cycle別Glossary Volを最終Softから分離する。
-        const calculateCycleSoft = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers) => {
+        const calculateCycleSoft = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers, basis = 'accepted') => {
             const soft = calculateCycleSoftBeforeGrocery(
-                sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers
+                sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers, basis
             );
             const node = getStationCodeFromSelectorTitle();
             if (!hasBogyoGroceryNode(node)) return soft;
@@ -2085,8 +2090,9 @@ function newFunction() {
             formatYMD(resolveBaseDateFromSelectedTab(getSelectedDateText())),
             getStationCodeFromSelectorTitle()
         );
-        // BOGYO SPRがあるService Typeだけ置換し、欠損・対象外Service Typeは従来SPRを使う。
-        const getBogyoAcceptedSoftForCycle = (cycle, fallbackSpr) => {
+        // BOGYO SPR ONでは、右パネルのService Type別Block数に参照済みSPRを掛ける。
+        // basis=accepted は中央Soft、basis=required は必須合計Softに使用する。
+        const getBogyoSoftForCycle = (cycle, fallbackSpr, basis) => {
             if (!getBogyoSprApplyEnabled()) return null;
             const cycleSpr = getCurrentBogyoSprValues()[cycle];
             if (!cycleSpr || typeof cycleSpr !== 'object') return null;
@@ -2099,8 +2105,9 @@ function newFunction() {
                 const serviceKey = getBogyoSprServiceKey(td.serviceType);
                 const bogyoSpr = serviceKey ? Number(cycleSpr[serviceKey]) : NaN;
                 const spr = Number.isFinite(bogyoSpr) ? bogyoSpr : fallbackSpr;
+                const blocks = basis === 'required' ? (Number(td.required) || 0) : (Number(td.accepted) || 0);
                 if (Number.isFinite(bogyoSpr)) usedBogyoSpr = true;
-                total += (Number(td.accepted) || 0) * spr;
+                total += blocks * spr;
             });
             return usedBogyoSpr ? Math.round(total) : null;
         };
@@ -2473,9 +2480,8 @@ function newFunction() {
             return out;
         };
         const saveActSprTotal = (v) => setStorage(getModeStorageKey('dsp-act-spr-total', 'dsp-ssdf-act-spr-total'), v);
-        // 算出SPRを左パネルのSPR（倍率）へ反映するか
-        const getSprCalcApply = () => getStorage('dsp-spr-calc-apply', false);
-        const saveSprCalcApply = (v) => setStorage('dsp-spr-calc-apply', !!v);
+        // Adjust SPRは常に左パネルへ反映する。
+        const getSprCalcApply = () => true;
         const sprSmallBtnStyle = (on) => 'padding:2px 6px;border-radius:3px;font-size:9px;font-weight:bold;cursor:pointer;white-space:nowrap;' +
             (on ? 'background:#00897B;border:1px solid #00695C;color:#fff;' : 'background:#fff;border:1px solid #ccc;color:#999;');
         const cvpApplyBtnText = (on) => 'Core All ' + (on ? 'ON' : 'OFF');
@@ -2483,7 +2489,7 @@ function newFunction() {
             'width:100%;padding:1px 2px;box-sizing:border-box;line-height:1.2;';
         const cvpCycleBtnStyle = (on) => sprSmallBtnStyle(on) +
             'width:28px;padding:1px 2px;font-size:8px;box-sizing:border-box;line-height:1.2;';
-        // ON にする直前のSPR（OFF で復元する）
+        // Adjust SPR算出時のフォールバックに使う元SPR
         const getSprCalcMultBackup = () => getStorage(
             getModeStorageKey('dsp-spr-calc-mult-backup', 'dsp-ssdf-spr-calc-mult-backup'),
             isEightSectorMode() ? SSDF_DEFAULTS : SSD_DEFAULTS
@@ -4210,32 +4216,28 @@ function newFunction() {
 
         const sectionTitle = (text, color) => '<div style="display:flex;align-items:center;font-weight:bold;color:' + color + ';padding:4px 2px;margin-bottom:6px;font-size:13px;border-bottom:1px solid #eee;">' + text + '</div>';
 
-        // Soft合計を2種類計算
+        // Soft合計は基準値の比較用。Buffer・Adjust・CVP・全Soft調整は含めない。
         const calcSoftTotals = () => {
             if (!currentSSDData) return { fromRequired: 0, fromAccepted: 0 };
 
             const multipliers = getSSDMultipliers();
-            const adjustments = getSSDAdjustments();
-            const softAdjustments = getSSDSoftAdjustments();
-            const overrides = getEffectiveC1C3Overrides();
-            const pct = getSoftPct();
-            const subtract = true;
-
             let fromRequired = 0;
             let fromAccepted = 0;
 
             for (let i = 0; i < getActiveCycleKeys().length; i++) {
                 const sk = getActiveCycleKeys()[i];
+                if (sk === 'SSD_C1' || sk === 'SSD_C3') continue;
                 const d = currentSSDData[sk];
                 const m = getCycleMultiplier(sk, multipliers);
-                const adj = adjustments[sk] || 0;
-                const softAdj = softAdjustments[sk] || 0;
-                const baseAcc = getBaseAccepted(sk, d, overrides);
-                // fromRequired: 必須 × SPR（SSD_C1/C3は除外）
-                if (sk !== 'SSD_C1' && sk !== 'SSD_C3') {
-                    fromRequired += Math.round(d.required * m);
-                }
-                fromAccepted += calculateCycleSoft(sk, baseAcc, adj, m, pct, overrides, subtract, softAdj, currentSSDData, multipliers);
+                const bogyoRequiredSoft = getBogyoSoftForCycle(sk, m, 'required');
+                const bogyoAcceptedSoft = getBogyoSoftForCycle(sk, m, 'accepted');
+
+                fromRequired += bogyoRequiredSoft === null
+                    ? Math.round((Number(d.required) || 0) * m)
+                    : bogyoRequiredSoft;
+                fromAccepted += bogyoAcceptedSoft === null
+                    ? Math.round((Number(d.accepted) || 0) * m)
+                    : bogyoAcceptedSoft;
             }
 
             return { fromRequired, fromAccepted };
@@ -4741,7 +4743,7 @@ function newFunction() {
             let html = '<div style="width:' + gridWidth + 'px;">';
 
             // ---- SPR設定（Cycle × Length）: Block数の直下へ挿入 ----
-            let actSprHtml = sectionHeader('Act SPR',
+            let actSprHtml = sectionHeader('Length SPR',
                 '<button id="sprcalc-clear" style="padding:1px 6px;box-sizing:border-box;line-height:1.2;background:#fff;border:1px solid #ccc;border-radius:3px;font-size:9px;font-weight:bold;color:#666;cursor:pointer;white-space:nowrap;">クリア</button>',
                 false);
             actSprHtml += '<div style="' + actSprCols + 'font-weight:bold;">' +
@@ -5059,19 +5061,6 @@ function newFunction() {
             }
         };
 
-        const restoreMultipliersFromBackup = () => {
-            const backup = getSprCalcMultBackup();
-            const mv = getSSDMultipliers();
-            getActivePrimaryCycleKeys().forEach(k => {
-                const v = Number(backup[k]);
-                mv[k] = Number.isFinite(v) ? v : (mv[k] || 1);
-                const el = document.getElementById('mult-' + k);
-                if (el) el.value = (mv[k] || 0).toFixed(1);
-            });
-            saveSSDMultipliers(mv);
-            refreshCycleValues();
-        };
-
         // ActSPRシート（1行目: Length見出し / A列: Cycle名）を SPR設定に反映
         // 戻り値: 反映できたCycle数
         const applyActSprFromSheetJson = (json) => {
@@ -5173,14 +5162,14 @@ function newFunction() {
                 sprInputRows +=
                     '<div style="display:grid;grid-template-columns:' + sprInputGridColumns + ';gap:4px;align-items:center;margin:4px 0;">' +
                     '<label style="font-size:11px;color:#555;font-weight:bold;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(ssdLabel(sk2)) + '</label>' +
-                    '<input type="number" id="mult-' + sk2 + '" value="' + (multipliers[sk2] || 1).toFixed(1) + '" step="0.1" min="0" max="100"' +
+                    '<input type="number" class="spr-source-standard" id="mult-' + sk2 + '" value="' + (multipliers[sk2] || 1).toFixed(1) + '" step="0.1" min="0" max="100"' +
                     ' style="width:100%;padding:4px;border:1px solid #ccc;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;" />' +
-                    '<input type="number" id="bogyo-spr-van-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.van) + '" step="0.01" min="0" max="100" placeholder="-"' +
+                    '<input type="number" class="spr-source-bogyo" id="bogyo-spr-van-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.van) + '" step="0.01" min="0" max="100" placeholder="-"' +
                     ' style="width:100%;padding:4px;border:1px solid #90CAF9;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#1565C0;font-weight:bold;" />' +
-                    '<input type="number" id="bogyo-spr-car-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.car) + '" step="0.01" min="0" max="100" placeholder="-"' +
+                    '<input type="number" class="spr-source-bogyo" id="bogyo-spr-car-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.car) + '" step="0.01" min="0" max="100" placeholder="-"' +
                     ' style="width:100%;padding:4px;border:1px solid #FFCC80;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#EF6C00;font-weight:bold;" />' +
                     (hasStandardParcel
-                        ? '<input type="number" id="bogyo-spr-dsp-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.dsp) + '" step="0.01" min="0" max="100" placeholder="-"' +
+                        ? '<input type="number" class="spr-source-bogyo" id="bogyo-spr-dsp-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.dsp) + '" step="0.01" min="0" max="100" placeholder="-"' +
                         ' style="width:100%;padding:4px;border:1px solid #A5D6A7;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#2E7D32;font-weight:bold;" />'
                         : '') +
                     '<input type="number" id="adj-' + sk2 + '" value="' + (adjustments[sk2] || 0) + '" step="1" min="-999" max="999"' +
@@ -5419,8 +5408,8 @@ function newFunction() {
                 '<span id="dsp-last-calc-time" style="font-size:11px;color:#999;">' + lastCalculatedTime + '</span>' +
                 '</div>' +
                 '<div style="display:grid;grid-template-columns:' + sprInputGridColumns + ';gap:4px;margin-bottom:6px;padding:0 2px;font-size:11px;color:#999;font-weight:bold;">' +
-                '<span></span><span style="text-align:center;">SPR</span><span style="text-align:center;color:#1565C0;">Van</span><span style="text-align:center;color:#EF6C00;">Car</span>' +
-                (hasStandardParcel ? '<span style="text-align:center;color:#2E7D32;">DSP</span>' : '') +
+                '<span></span><span class="spr-source-standard" style="text-align:center;">SPR</span><span class="spr-source-bogyo" style="text-align:center;color:#1565C0;">Van</span><span class="spr-source-bogyo" style="text-align:center;color:#EF6C00;">Car</span>' +
+                (hasStandardParcel ? '<span class="spr-source-bogyo" style="text-align:center;color:#2E7D32;">DSP</span>' : '') +
                 '<span style="text-align:center;color:#f44336;">Buffer</span><span style="text-align:center;color:#2196F3;">Adjust</span>' +
                 '</div>' +
                 sprInputRows +
@@ -5454,6 +5443,19 @@ function newFunction() {
                 '</div>' +
                 '</div>' +
                 '</div>';
+
+            const updateSprSourceVisualState = () => {
+                const bogyoOn = getBogyoSprApplyEnabled();
+                leftPanel.querySelectorAll('.spr-source-standard').forEach(element => {
+                    element.style.opacity = bogyoOn ? '0.3' : '1';
+                    element.style.transition = 'opacity 0.15s ease';
+                });
+                leftPanel.querySelectorAll('.spr-source-bogyo').forEach(element => {
+                    element.style.opacity = bogyoOn ? '1' : '0.3';
+                    element.style.transition = 'opacity 0.15s ease';
+                });
+            };
+            updateSprSourceVisualState();
 
             // 中パネル
             const midPanel = document.createElement('div');
@@ -5566,22 +5568,19 @@ function newFunction() {
             sprCalcPanel.id = 'dsp-spr-calc-panel';
             const sprBasis = getSprCalcBasis();
             const adjustSprMethod = getAdjustSprMethod();
-            const sprCalcApplyOn = getSprCalcApply();
             // width は renderSprCalcBody() が表の幅に合わせて上書きする
             sprCalcPanel.style.cssText = 'width:600px;min-width:600px;padding:0 8px 6px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
             sprCalcPanel.innerHTML =
                 '<div style="position:sticky;top:0;z-index:3;display:flex;align-items:center;justify-content:space-between;margin:0 -8px 6px;padding:6px 8px 4px;background:#fff;border-top-left-radius:6px;border-bottom:2px solid #e0f2f1;">' +
                 '<div style="display:flex;align-items:center;gap:8px;">' +
-                '<span style="font-weight:bold;color:#00897B;font-size:13px;">SPR算出</span>' +
+                '<span style="font-weight:bold;color:#00897B;font-size:13px;">Adjust SPR算出</span>' +
                 '<span style="height:14px;border-left:1px solid #ccc;"></span>' +
-                '<span style="font-size:9px;color:#777;white-space:nowrap;">Adjust SPR:</span>' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="adjust-spr-method" value="length"' + (adjustSprMethod === 'length' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />Length</label>' +
                 '<label style="font-size:10px;color:#2E7D32;cursor:pointer;white-space:nowrap;"><input type="radio" name="adjust-spr-method" value="bogyo"' + (adjustSprMethod === 'bogyo' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />BOGYO</label>' +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:8px;">' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="required"' + (sprBasis === 'required' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />必須</label>' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="accepted"' + (sprBasis === 'accepted' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />受諾</label>' +
-                '<button id="sprcalc-apply-toggle" type="button" style="' + sprSmallBtnStyle(sprCalcApplyOn) + 'padding:2px 6px;box-sizing:border-box;line-height:1.2;white-space:nowrap;">Adjust SPR反映 ' + (sprCalcApplyOn ? 'ON' : 'OFF') + '</button>' +
                 '</div>' +
                 '</div>' +
                 '<div id="spr-calc-body"></div>';
@@ -5599,26 +5598,15 @@ function newFunction() {
                 this.setAttribute('aria-pressed', next ? 'true' : 'false');
                 this.innerHTML = 'BOGYO SPR<br>' + (next ? 'ON' : 'OFF');
                 this.style.background = next ? '#43A047' : '#EF5350';
+                updateSprSourceVisualState();
                 refreshCycleValues();
-            });
-            sprCalcPanel.querySelector('#sprcalc-apply-toggle')?.addEventListener('click', function () {
-                if (getSprCalcApply()) {
-                    saveSprCalcApply(false);
-                    restoreMultipliersFromBackup();
-                } else {
-                    saveSprCalcMultBackup(getSSDMultipliers());
-                    saveSprCalcApply(true);
-                }
-                const next = getSprCalcApply();
-                this.textContent = 'Adjust SPR反映 ' + (next ? 'ON' : 'OFF');
-                this.style.cssText = sprSmallBtnStyle(next) + 'padding:2px 6px;box-sizing:border-box;line-height:1.2;white-space:nowrap;';
-                renderSprCalcBody(sprCalcBody);
             });
             sprCalcPanel.querySelectorAll('input[name="spr-calc-basis"]').forEach(function (radio) {
                 radio.addEventListener('change', function () {
                     if (!this.checked) return;
                     saveSprCalcBasis(this.value);
                     renderSprCalcBody(sprCalcBody);
+                    refreshCycleValues();
                 });
             });
             sprCalcPanel.querySelectorAll('input[name="adjust-spr-method"]').forEach(function (radio) {
@@ -5626,6 +5614,7 @@ function newFunction() {
                     if (!this.checked) return;
                     saveAdjustSprMethod(this.value);
                     renderSprCalcBody(sprCalcBody);
+                    refreshCycleValues();
                 });
             });
 
@@ -5868,14 +5857,26 @@ function newFunction() {
             var actSprMessage = '';
             var bsSheetMessage = '';
 
+            // 旧形式はA2〜A7に6 CycleのSPR行を持つ。行数ではなくA列のCycle名で有無を判定する。
+            var hasLegacyCycleSprRows = function (json) {
+                if (!Array.isArray(json)) return false;
+                var cycleKeys = getActivePrimaryCycleKeys();
+                if (json.length < cycleKeys.length + 1) return false;
+                for (var i = 0; i < cycleKeys.length; i++) {
+                    var row = json[i + 1] || [];
+                    if (resolveSSDKey(row[0]) !== cycleKeys[i]) return false;
+                }
+                return true;
+            };
+
             var processSPRExcelData = function (data, showAlert) {
                 try {
                     var arr = new Uint8Array(data);
                     var wb = XLSX.read(arr, { type: 'array' });
                     var ws = wb.Sheets[wb.SheetNames[0]];
                     var json = XLSX.utils.sheet_to_json(ws, { header: 1 });
-                    if (!json || json.length < 7) {
-                        if (showAlert) alert('Excelの行数が不足しています（7行以上必要）');
+                    if (!json || json.length < 2) {
+                        if (showAlert) alert('Excelに設定値の行がありません');
                         return;
                     }
                     // キャッシュに保存
@@ -5924,7 +5925,7 @@ function newFunction() {
             };
 
             var applySPRFromJson = function (json, showAlert) {
-                if (!json || json.length < 7) return;
+                if (!json || json.length < 2) return;
                 if (isEightSectorMode()) {
                     // 既存6 Sector形式のSPR/CVP値はSSDFへ推測マッピングしない。
                     saveCvpVol(getCvpVolDefaults());
@@ -5959,14 +5960,7 @@ function newFunction() {
                     }
                 }
                 if (colIdx < 0) {
-                    // 該当日付なし：SPR/CVP全て0にする
-                    var mv = getSSDMultipliers();
-                    for (var ri = 0; ri < getActivePrimaryCycleKeys().length; ri++) {
-                        mv[getActivePrimaryCycleKeys()[ri]] = 0;
-                        var eli = document.getElementById('mult-' + getActivePrimaryCycleKeys()[ri]);
-                        if (eli) eli.value = '0.0';
-                    }
-                    saveSSDMultipliers(mv);
+                    // 該当日付なし：ファイル由来のCVP値だけを0へ戻す。Cycle SPRはファイルから読み込まない。
                     var ov0 = getC1C3Overrides();
                     var cvpKeys0 = ['SSD_C1_1', 'SSD_C1_1B', 'SSD_C3_3B', 'SSD_C3_4'];
                     var cvpIds0 = ['cvp-SSD_C1_1', 'cvp-SSD_C1_1B', 'cvp-SSD_C3_3B', 'cvp-SSD_C3_4'];
@@ -5982,30 +5976,19 @@ function newFunction() {
                     saveGrocerySoftValues(getGrocerySoftDefaults());
                     refreshCycleValues();
                     renderSprCalcBody();
-                    if (showAlert) alert('該当日付の列が見つかりません（' + md.month + '月' + md.day + '日）。SPR/CVPを0に設定しました。');
+                    if (showAlert) alert('該当日付の列が見つかりません（' + md.month + '月' + md.day + '日）。CVP値を0に設定しました。');
                     return;
                 }
-                var mv = getSSDMultipliers();
-                for (var r = 1; r <= 6 && r < json.length; r++) {
-                    var val = json[r][colIdx];
-                    var ssd = getActivePrimaryCycleKeys()[r - 1];
-                    if (ssd) {
-                        mv[ssd] = (val !== undefined && val !== null && val !== '') ? Math.round(Number(val) * 10) / 10 || 0 : 0;
-                        var el = document.getElementById('mult-' + ssd);
-                        if (el) el.value = mv[ssd].toFixed(1);
-                    }
-                }
-                saveSSDMultipliers(mv);
-                // 反映ONのときは「ファイルの値」を復元用として保持し、その上で算出SPRを反映
-                if (getSprCalcApply()) saveSprCalcMultBackup(mv);
+                // 2〜7行目のCycle SPRは旧形式でも読み込まない。
+                // 新形式では6行削除されるため、CVP以降の固定行を補正する。
+                var rowShift = hasLegacyCycleSprRows(json) ? 0 : -6;
 
-                // 11〜16行目: CVP値をc1c3 overridesに反映
-                // 行11=SSD_1→SSD_C1_1, 行12=SSD_1_B→SSD_C1_1B, 行15=SSD_3_B→SSD_C3_3B, 行16=SSD_4→SSD_C3_4
+                // CVP値をc1c3 overridesに反映
                 var cvpMapping = [
-                    { row: 10, key: 'SSD_C1_1', inputId: 'cvp-SSD_C1_1' },
-                    { row: 11, key: 'SSD_C1_1B', inputId: 'cvp-SSD_C1_1B' },
-                    { row: 14, key: 'SSD_C3_3B', inputId: 'cvp-SSD_C3_3B' },
-                    { row: 15, key: 'SSD_C3_4', inputId: 'cvp-SSD_C3_4' }
+                    { row: 10 + rowShift, key: 'SSD_C1_1', inputId: 'cvp-SSD_C1_1' },
+                    { row: 11 + rowShift, key: 'SSD_C1_1B', inputId: 'cvp-SSD_C1_1B' },
+                    { row: 14 + rowShift, key: 'SSD_C3_3B', inputId: 'cvp-SSD_C3_3B' },
+                    { row: 15 + rowShift, key: 'SSD_C3_4', inputId: 'cvp-SSD_C3_4' }
                 ];
                 var ov = getC1C3Overrides();
                 for (var ci = 0; ci < cvpMapping.length; ci++) {
@@ -6022,20 +6005,20 @@ function newFunction() {
                 ov['SSD_C3'] = (ov['SSD_C3_3B'] || 0) + (ov['SSD_C3_4'] || 0);
                 saveC1C3Overrides(ov);
 
-                // 19〜24行目: CVP Vol（SPR算出パネルのVol Gap用）
+                // CVP Vol（旧形式19〜24行目／新形式13〜18行目）
                 var cv = {};
                 for (var vi = 0; vi < getActivePrimaryCycleKeys().length; vi++) {
-                    var vrow = json[18 + vi];
+                    var vrow = json[18 + rowShift + vi];
                     var vval = vrow ? vrow[colIdx] : null;
                     var vnum = (vval !== undefined && vval !== null && vval !== '') ? Math.round(Number(vval)) : 0;
                     cv[getActivePrimaryCycleKeys()[vi]] = Number.isFinite(vnum) && vnum > 0 ? vnum : 0;
                 }
                 saveCvpVol(cv);
 
-                // 31〜36行目: Glossary Vol → Grocery Soft（Cycle順）
+                // Glossary Vol → Grocery Soft（旧形式31〜36行目／新形式25〜30行目）
                 var grocerySoft = {};
                 for (var gi = 0; gi < getActivePrimaryCycleKeys().length; gi++) {
-                    var groceryRow = json[30 + gi];
+                    var groceryRow = json[30 + rowShift + gi];
                     var groceryValue = groceryRow ? groceryRow[colIdx] : null;
                     var groceryNumber = (groceryValue !== undefined && groceryValue !== null && groceryValue !== '')
                         ? Math.round(Number(groceryValue))
@@ -6049,7 +6032,7 @@ function newFunction() {
                 refreshCycleValues();
                 renderSprCalcBody();
                 applyDerivedSprToMultipliers();
-                if (showAlert) alert('SPR/CVPを反映しました。' + actSprMessage + bsSheetMessage);
+                if (showAlert) alert('CVPを反映しました。' + actSprMessage + bsSheetMessage);
             };
 
             // 日付変更時にキャッシュからSPR自動反映
@@ -6292,77 +6275,6 @@ function newFunction() {
             document.getElementById('dl-future-req-btn')?.addEventListener('click', downloadFutureRequiredExcel);
 
             setFutureDownloadButtonState(isFutureRequiredDownloading);
-
-            // 日付変更時にキャッシュからSPR自動反映
-            try {
-                var cached = localStorage.getItem('dsp-spr-excel-cache');
-                if (cached && !isEightSectorMode()) {
-                    var json = JSON.parse(cached);
-                    if (json && json.length >= 7) {
-                        var headerRow = json[0];
-                        var selectedText = getSelectedDateText();
-                        var md = parseMonthDayFromText(selectedText);
-                        if (md) {
-                            var colIdx = -1;
-                            for (var c = 0; c < headerRow.length; c++) {
-                                var cell = headerRow[c];
-                                if (!cell) continue;
-                                var cellDate = null;
-                                if (typeof cell === 'number') {
-                                    cellDate = new Date((cell - 25569) * 86400 * 1000);
-                                } else if (typeof cell === 'string') {
-                                    cellDate = new Date(cell);
-                                }
-                                if (cellDate && !isNaN(cellDate.getTime())) {
-                                    if (cellDate.getMonth() + 1 === md.month && cellDate.getDate() === md.day) {
-                                        colIdx = c;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (colIdx >= 0) {
-                                var mv = getSSDMultipliers();
-                                for (var r = 1; r <= 6 && r < json.length; r++) {
-                                    var val = json[r][colIdx];
-                                    var ssd = getActivePrimaryCycleKeys()[r - 1];
-                                    if (ssd) {
-                                        mv[ssd] = (val !== undefined && val !== null && val !== '') ? Math.round(Number(val) * 10) / 10 || 0 : 0;
-                                        var el = document.getElementById('mult-' + ssd);
-                                        if (el) el.value = mv[ssd].toFixed(1);
-                                    }
-                                }
-                                saveSSDMultipliers(mv);
-                                // 反映ONのときはファイルの値を復元用に保持
-                                if (getSprCalcApply()) saveSprCalcMultBackup(mv);
-
-                                // CVP値も反映 (行11,12,15,16 → 0-indexed: 10,11,14,15)
-                                var cvpMap = [
-                                    { row: 10, key: 'SSD_C1_1', inputId: 'cvp-SSD_C1_1' },
-                                    { row: 11, key: 'SSD_C1_1B', inputId: 'cvp-SSD_C1_1B' },
-                                    { row: 14, key: 'SSD_C3_3B', inputId: 'cvp-SSD_C3_3B' },
-                                    { row: 15, key: 'SSD_C3_4', inputId: 'cvp-SSD_C3_4' }
-                                ];
-                                var ov2 = getC1C3Overrides();
-                                for (var ci2 = 0; ci2 < cvpMap.length; ci2++) {
-                                    var m2 = cvpMap[ci2];
-                                    if (m2.row < json.length) {
-                                        var cv = json[m2.row][colIdx];
-                                        var nv = (cv !== undefined && cv !== null && cv !== '') ? Math.floor(Number(cv)) || 0 : 0;
-                                        ov2[m2.key] = nv;
-                                        var ce = document.getElementById(m2.inputId);
-                                        if (ce) ce.value = nv;
-                                    }
-                                }
-                                ov2['SSD_C1'] = (ov2['SSD_C1_1'] || 0) + (ov2['SSD_C1_1B'] || 0);
-                                ov2['SSD_C3'] = (ov2['SSD_C3_3B'] || 0) + (ov2['SSD_C3_4'] || 0);
-                                saveC1C3Overrides(ov2);
-
-                                refreshCycleValues();
-                            }
-                        }
-                    }
-                }
-            } catch (e_cache) { }
 
             // キャッシュ反映で上書きされた後に、算出SPRの反映（ON時）を最後に適用する
             applyDerivedSprToMultipliers();
