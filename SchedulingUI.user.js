@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      25.2
+// @version      25.3
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -1851,7 +1851,16 @@ function newFunction() {
             return { vanReq, vanAcc, carReq, carAcc };
         };
 
-        const getBaseAccepted = (sk, d, overrides) => (sk === 'SSD_C1' || sk === 'SSD_C3') ? (overrides[sk] || 0) : d.accepted;
+        const getCycleBlocksForSpr = (sk, data, basis = 'accepted') => {
+            if (getAdjustSprMethod() === 'bogyo') {
+                return getBogyoServiceCountForCycle(sk, basis);
+            }
+            return basis === 'required' ? (Number(data?.required) || 0) : (Number(data?.accepted) || 0);
+        };
+        const getBaseAccepted = (sk, d, overrides) => {
+            if (sk === 'SSD_C1' || sk === 'SSD_C3') return overrides[sk] || 0;
+            return getCycleBlocksForSpr(sk, d, 'accepted');
+        };
 
         const applyPct = (baseSoft, pct) => Math.round(baseSoft * (1 + pct / 100));
 
@@ -1871,13 +1880,20 @@ function newFunction() {
 
         const applySoftAdjustment = (soft, adjust) => Math.max(0, soft + (adjust || 0));
 
-        const getCycleMultiplier = (sk, multipliers) => (sk === 'SSD_C1' || sk === 'SSD_C3') ? 1 : (multipliers[sk] || 1);
+        const getCycleMultiplier = (sk, multipliers) => {
+            if (sk === 'SSD_C1' || sk === 'SSD_C3') return 1;
+            if (getAdjustSprMethod() === 'bogyo') {
+                const matchingSpr = getMatchingBogyoAdjustSprForCycle(sk);
+                if (matchingSpr !== null) return matchingSpr;
+            }
+            return multipliers[sk] || 1;
+        };
 
         // 入力値固定モードで、基準Block数 × SPRを超えないようにする上限
         const getFixedInputMax = (dataKey, ssdData, multipliers, basis = 'accepted') => {
             const data = ssdData && ssdData[dataKey] ? ssdData[dataKey] : {};
-            const blocks = basis === 'required' ? (Number(data.required) || 0) : (Number(data.accepted) || 0);
-            const spr = multipliers ? (multipliers[dataKey] || 1) : 1;
+            const blocks = getCycleBlocksForSpr(dataKey, data, basis);
+            const spr = multipliers ? getCycleMultiplier(dataKey, multipliers) : 1;
             const bogyoSoft = getBogyoSoftForCycle(dataKey, spr, basis);
             return Math.max(0, bogyoSoft === null ? Math.round(blocks * spr) : bogyoSoft);
         };
@@ -1895,7 +1911,9 @@ function newFunction() {
                 : CVP_CYCLE_ENABLED_DEFAULTS;
             const bogyoSoft = getBogyoSoftForCycle(sk, multiplier, basis);
             const bufferSpr = getBogyoBufferSprForCycle(sk, multiplier);
-            const normalBaseSoft = (bogyoSoft === null ? baseValue * multiplier : bogyoSoft) + buffer * bufferSpr;
+            const grayBaseSoft = baseValue * multiplier;
+            const normalizedGrayBaseSoft = getAdjustSprMethod() === 'bogyo' ? Math.round(grayBaseSoft) : grayBaseSoft;
+            const normalBaseSoft = (bogyoSoft === null ? normalizedGrayBaseSoft : bogyoSoft) + buffer * bufferSpr;
             if (!cvpFixedMode && (sk === 'SSD_C1' || sk === 'SSD_C3')) return 0;
             if (subtract && cvpFixedMode && CVP_CYCLE_KEYS.includes(sk) && cvpCycleEnabled[sk] === false) {
                 const baseSoft = normalBaseSoft;
@@ -1971,11 +1989,11 @@ function newFunction() {
                     if (fixedMode) {
                         // (SSD_1の受諾×SPR_1 - SSD_1入力値) + (SSD_1_Bの受諾×SPR_1B - SSD_1B入力値) - CVP_Buffer×SPR
                         const data1 = ssdData && ssdData['SSD_1'] ? ssdData['SSD_1'] : {};
-                        const blocks1 = basis === 'required' ? (Number(data1.required) || 0) : (Number(data1.accepted) || 0);
-                        const spr1 = allMultipliers ? (allMultipliers['SSD_1'] || 1) : 1;
+                        const blocks1 = getCycleBlocksForSpr('SSD_1', data1, basis);
+                        const spr1 = allMultipliers ? getCycleMultiplier('SSD_1', allMultipliers) : 1;
                         const data1B = ssdData && ssdData['SSD_1_B'] ? ssdData['SSD_1_B'] : {};
-                        const blocks1B = basis === 'required' ? (Number(data1B.required) || 0) : (Number(data1B.accepted) || 0);
-                        const spr1B = allMultipliers ? (allMultipliers['SSD_1_B'] || 1) : 1;
+                        const blocks1B = getCycleBlocksForSpr('SSD_1_B', data1B, basis);
+                        const spr1B = allMultipliers ? getCycleMultiplier('SSD_1_B', allMultipliers) : 1;
                         const ov = overrides || {};
                         const cycle1On = cvpCycleEnabled['SSD_1'] !== false;
                         const cycle1BOn = cvpCycleEnabled['SSD_1_B'] !== false;
@@ -1997,11 +2015,11 @@ function newFunction() {
                     if (fixedMode) {
                         // (SSD_3_Bの受諾×SPR_3B - SSD_3B入力値) + (SSD_4の受諾×SPR_4 - SSD_4入力値) - CVP_Buffer×SPR
                         const data3B = ssdData && ssdData['SSD_3_B'] ? ssdData['SSD_3_B'] : {};
-                        const blocks3B = basis === 'required' ? (Number(data3B.required) || 0) : (Number(data3B.accepted) || 0);
-                        const spr3B = allMultipliers ? (allMultipliers['SSD_3_B'] || 1) : 1;
+                        const blocks3B = getCycleBlocksForSpr('SSD_3_B', data3B, basis);
+                        const spr3B = allMultipliers ? getCycleMultiplier('SSD_3_B', allMultipliers) : 1;
                         const data4 = ssdData && ssdData['SSD_4'] ? ssdData['SSD_4'] : {};
-                        const blocks4 = basis === 'required' ? (Number(data4.required) || 0) : (Number(data4.accepted) || 0);
-                        const spr4 = allMultipliers ? (allMultipliers['SSD_4'] || 1) : 1;
+                        const blocks4 = getCycleBlocksForSpr('SSD_4', data4, basis);
+                        const spr4 = allMultipliers ? getCycleMultiplier('SSD_4', allMultipliers) : 1;
                         const ov = overrides || {};
                         const cycle3BOn = cvpCycleEnabled['SSD_3_B'] !== false;
                         const cycle4On = cvpCycleEnabled['SSD_4'] !== false;
@@ -2116,6 +2134,55 @@ function newFunction() {
             return usedBogyoSpr ? Math.round(total) : null;
         };
 
+        // BOGYO Adjust SPRは、選択中の必須/受諾Block構成を使う。
+        const getBogyoServiceCounts = (cycle, basis = 'accepted', useAdjust = false) => {
+            const counts = { van: 0, car: 0, dsp: 0 };
+            (currentTimeDataList || []).forEach(td => {
+                if (td.ssdGroup !== cycle) return;
+                const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                if (!serviceKey) return;
+                const blocks = basis === 'required' ? (Number(td.required) || 0) : (Number(td.accepted) || 0);
+                counts[serviceKey] += blocks;
+            });
+
+            if (useAdjust && basis === 'required') {
+                const adjust = getTimeReqAdjust();
+                const adjustRows = getAdjustTimeDataList();
+                const adjKeyMap = buildTimeAdjKeyMap(adjustRows);
+                adjustRows.forEach(td => {
+                    if (td.ssdGroup !== cycle) return;
+                    const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                    if (!serviceKey) return;
+                    const required = Number(td.required) || 0;
+                    const adjusted = Math.max(0, required + normalizeTimeAdjDelta(adjust[adjKeyMap.get(td)]));
+                    counts[serviceKey] += adjusted - required;
+                    if (counts[serviceKey] < 0) counts[serviceKey] = 0;
+                });
+            }
+            return counts;
+        };
+        const getBogyoServiceCountForCycle = (cycle, basis = 'accepted') => {
+            const counts = getBogyoServiceCounts(cycle, basis);
+            return counts.van + counts.car + counts.dsp;
+        };
+        const getMatchingBogyoAdjustSprForCycle = (cycle, basis = getSprCalcBasis()) => {
+            const counts = getBogyoServiceCounts(cycle, basis);
+            const cycleSpr = getCurrentBogyoSprValues()[cycle] || {};
+            let totalBlocks = 0;
+            let weightedSpr = 0;
+            for (const serviceKey of ['van', 'car', 'dsp']) {
+                const blocks = counts[serviceKey];
+                if (blocks <= 0) continue;
+                const rawSpr = cycleSpr[serviceKey];
+                if (rawSpr === undefined || rawSpr === null || rawSpr === '') return null;
+                const spr = Number(rawSpr);
+                if (!Number.isFinite(spr)) return null;
+                totalBlocks += blocks;
+                weightedSpr += blocks * spr;
+            }
+            return totalBlocks > 0 ? weightedSpr / totalBlocks : null;
+        };
+
         // 中央パネルのSoft/Hardは、BOGYO ON時に必要なService SPRがなければ表示しない。
         // 灰色のCycle SPRでは補完しない。CVP行は元Cycleの利用可否を引き継ぐ。
         const isBogyoSoftAvailableForCycle = (cycle, basis = 'accepted') => {
@@ -2147,10 +2214,10 @@ function newFunction() {
             return hasAnySpr;
         };
 
-        // 左パネルのBufferは、BOGYO ON時だけ同CycleのVan SPRを使う。
+        // 左パネルのBufferは、BOGYO SPR ONまたはAdjust SPR BOGYO時に同CycleのVan SPRを使う。
         // Van SPRが未取得なら従来のCycle SPRへフォールバックする。
         const getBogyoBufferSprForCycle = (cycle, fallbackSpr) => {
-            if (!getBogyoSprApplyEnabled()) return fallbackSpr;
+            if (!getBogyoSprApplyEnabled() && getAdjustSprMethod() !== 'bogyo') return fallbackSpr;
             const cycleSpr = getCurrentBogyoSprValues()[cycle];
             if (!cycleSpr || typeof cycleSpr !== 'object') return fallbackSpr;
             const rawVanSpr = cycleSpr.van;
@@ -4293,7 +4360,7 @@ function newFunction() {
 
                 if (!bogyoOn) {
                     fromRequired += Math.round((Number(d.required) || 0) * m);
-                    fromAccepted += Math.round((Number(d.accepted) || 0) * m);
+                    fromAccepted += Math.round(getCycleBlocksForSpr(sk, d, 'accepted') * m);
                     requiredCount++;
                     acceptedCount++;
                     continue;
@@ -4687,22 +4754,22 @@ function newFunction() {
             return { keys, map };
         };
 
-        const computeBogyoAdjustSpr = (cycle, serviceHours) => {
+        const computeBogyoAdjustSpr = (cycle, serviceCounts) => {
             const cycleSpr = getCurrentBogyoSprValues()[cycle] || {};
-            let totalHours = 0;
+            let totalBlocks = 0;
             let weightedSpr = 0;
 
             for (const serviceKey of ['van', 'car', 'dsp']) {
-                const hours = Number(serviceHours?.[serviceKey]) || 0;
-                if (hours <= 0) continue;
+                const blocks = Number(serviceCounts?.[serviceKey]) || 0;
+                if (blocks <= 0) continue;
                 const rawBogyoSpr = cycleSpr[serviceKey];
                 if (rawBogyoSpr === undefined || rawBogyoSpr === null || rawBogyoSpr === '') return null;
                 const bogyoSpr = Number(rawBogyoSpr);
                 if (!Number.isFinite(bogyoSpr)) return null;
-                totalHours += hours;
-                weightedSpr += hours * bogyoSpr;
+                totalBlocks += blocks;
+                weightedSpr += blocks * bogyoSpr;
             }
-            return totalHours > 0 ? Math.round((weightedSpr / totalHours) * 10) / 10 : null;
+            return totalBlocks > 0 ? weightedSpr / totalBlocks : null;
         };
 
         // Adjust SPR方式がBOGYOのとき、参照SPRが揃うCycleだけを利用可能とする。
@@ -4714,10 +4781,8 @@ function newFunction() {
                 return availability;
             }
 
-            const basis = getSprCalcBasis();
-            const serviceHours = buildBogyoServiceHourMatrix(basis, false);
             primaryKeys.forEach(cycle => {
-                availability[cycle] = computeBogyoAdjustSpr(cycle, serviceHours.map[cycle] || {}) !== null;
+                availability[cycle] = getMatchingBogyoAdjustSprForCycle(cycle) !== null;
             });
             if (!isEightSectorMode()) {
                 availability.SSD_C1 = availability.SSD_1 === true && availability.SSD_1_B === true;
@@ -4756,10 +4821,15 @@ function newFunction() {
             const adjustSprMethod = getAdjustSprMethod();
             const { keys, lengths, map } = buildBlockMatrix(basis);
             const bogyoServiceBlocks = buildBogyoServiceBlockMatrix(basis);
-            // adjust 反映後のBlock数（lengths は base と同じ構成になる）
+            // BOGYO方式は選択中の必須/受諾Block数を使う。
+            const bogyoServiceCounts = {};
+            const adjustedBogyoServiceCounts = {};
+            keys.forEach(cycle => {
+                bogyoServiceCounts[cycle] = getBogyoServiceCounts(cycle, basis, false);
+                adjustedBogyoServiceCounts[cycle] = getBogyoServiceCounts(cycle, basis, true);
+            });
+            // adjust 反映後のBlock数
             const adjMatrix = buildBlockMatrix(basis, true);
-            const bogyoServiceHours = buildBogyoServiceHourMatrix(basis, false);
-            const adjustedBogyoServiceHours = buildBogyoServiceHourMatrix(basis, true);
 
             if (lengths.length === 0) {
                 body.innerHTML = '<div style="font-size:11px;color:#999;padding:10px 2px;">データなし</div>';
@@ -4868,13 +4938,13 @@ function newFunction() {
                 lengths.forEach(length => { row[length] = cycleSpr; });
                 return row;
             };
-            const computeCycleGap = (cycleKey, blocksByLen, serviceHoursByType, cvp) => {
+            const computeCycleGap = (cycleKey, blocksByLen, serviceCounts, cvp) => {
                 if (applyOn && adjustSprMethod === 'bogyo') {
-                    const bogyoSpr = computeBogyoAdjustSpr(cycleKey, serviceHoursByType);
+                    const bogyoSpr = computeBogyoAdjustSpr(cycleKey, serviceCounts);
                     if (bogyoSpr === null) return null;
-                    const row = {};
-                    lengths.forEach(length => { row[length] = bogyoSpr; });
-                    return computeAdjGapRow(blocksByLen, row, lengths, cvp);
+                    const blocks = ['van', 'car', 'dsp'].reduce((sum, serviceKey) => sum + (Number(serviceCounts?.[serviceKey]) || 0), 0);
+                    const volume = Math.round(blocks * bogyoSpr);
+                    return { blocks, spr: bogyoSpr, volume, gap: volume - (cvp || 0) };
                 }
                 return computeAdjGapRow(blocksByLen, getVolumeSprRow(cycleKey), lengths, cvp);
             };
@@ -4897,8 +4967,8 @@ function newFunction() {
 
             keys.forEach(k => {
                 const cvp = cvpVol[k] || 0;
-                const base = computeCycleGap(k, map[k] || {}, bogyoServiceHours.map[k] || {}, cvp);
-                const adj = computeCycleGap(k, adjMatrix.map[k] || {}, adjustedBogyoServiceHours.map[k] || {}, cvp);
+                const base = computeCycleGap(k, map[k] || {}, bogyoServiceCounts[k] || {}, cvp);
+                const adj = computeCycleGap(k, adjMatrix.map[k] || {}, adjustedBogyoServiceCounts[k] || {}, cvp);
                 const baseAvailable = base !== null;
                 const adjAvailable = adj !== null;
                 const spr = baseAvailable ? base.spr : 0;
@@ -5123,7 +5193,6 @@ function newFunction() {
                 const basis = getSprCalcBasis();
                 const adjustSprMethod = getAdjustSprMethod();
                 const { keys, lengths, map } = buildBlockMatrix(basis);
-                const bogyoServiceHours = buildBogyoServiceHourMatrix(basis, false);
                 const sprMap = getSprCalcLenSpr();
                 const mv = getSSDMultipliers();
                 let changed = false;
@@ -5131,7 +5200,7 @@ function newFunction() {
                 keys.forEach(k => {
                     let v = 0;
                     if (adjustSprMethod === 'bogyo') {
-                        v = computeBogyoAdjustSpr(k, bogyoServiceHours.map[k] || {});
+                        v = getMatchingBogyoAdjustSprForCycle(k);
                     } else {
                         const row = map[k] || {};
                         const sprRow = sprMap[k] || {};
@@ -5144,10 +5213,11 @@ function newFunction() {
                         if (blocks > 0 && vol > 0) v = Math.round((vol / blocks) * 10) / 10;
                     }
                     if (v === null || v <= 0) return;
+                    const storedValue = Math.round(v * 10) / 10;
 
-                    if (mv[k] !== v) { mv[k] = v; changed = true; }
+                    if (mv[k] !== storedValue) { mv[k] = storedValue; changed = true; }
                     const el = document.getElementById('mult-' + k);
-                    if (el) el.value = v.toFixed(1);
+                    if (el) el.value = storedValue.toFixed(1);
                 });
 
                 if (changed) {
@@ -5677,8 +5747,8 @@ function newFunction() {
             // SPR算出パネル（左パネルの左側 / 算出ロジックは今後実装）
             const sprCalcPanel = document.createElement('div');
             sprCalcPanel.id = 'dsp-spr-calc-panel';
-            const sprBasis = getSprCalcBasis();
             const adjustSprMethod = getAdjustSprMethod();
+            const sprBasis = getSprCalcBasis();
             // width は renderSprCalcBody() が表の幅に合わせて上書きする
             sprCalcPanel.style.cssText = 'width:600px;min-width:600px;padding:0 8px 6px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
             sprCalcPanel.innerHTML =
