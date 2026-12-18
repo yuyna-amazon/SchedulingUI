@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      25.1
+// @version      25.2
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -2092,6 +2092,7 @@ function newFunction() {
         );
         // BOGYO SPR ONでは、右パネルのService Type別Block数に参照済みSPRを掛ける。
         // basis=accepted は中央Soft、basis=required は必須合計Softに使用する。
+        // 未取得SPRを灰色のCycle SPRで補完せず、BOGYO対象外のService Typeは集計しない。
         const getBogyoSoftForCycle = (cycle, fallbackSpr, basis) => {
             if (!getBogyoSprApplyEnabled()) return null;
             const cycleSpr = getCurrentBogyoSprValues()[cycle];
@@ -2103,13 +2104,47 @@ function newFunction() {
             let total = 0;
             rows.forEach(td => {
                 const serviceKey = getBogyoSprServiceKey(td.serviceType);
-                const bogyoSpr = serviceKey ? Number(cycleSpr[serviceKey]) : NaN;
-                const spr = Number.isFinite(bogyoSpr) ? bogyoSpr : fallbackSpr;
+                if (!serviceKey) return;
+                const rawBogyoSpr = cycleSpr[serviceKey];
+                if (rawBogyoSpr === undefined || rawBogyoSpr === null || rawBogyoSpr === '') return;
+                const bogyoSpr = Number(rawBogyoSpr);
+                if (!Number.isFinite(bogyoSpr)) return;
                 const blocks = basis === 'required' ? (Number(td.required) || 0) : (Number(td.accepted) || 0);
-                if (Number.isFinite(bogyoSpr)) usedBogyoSpr = true;
-                total += blocks * spr;
+                usedBogyoSpr = true;
+                total += blocks * bogyoSpr;
             });
             return usedBogyoSpr ? Math.round(total) : null;
+        };
+
+        // 中央パネルのSoft/Hardは、BOGYO ON時に必要なService SPRがなければ表示しない。
+        // 灰色のCycle SPRでは補完しない。CVP行は元Cycleの利用可否を引き継ぐ。
+        const isBogyoSoftAvailableForCycle = (cycle, basis = 'accepted') => {
+            if (!getBogyoSprApplyEnabled()) return true;
+            if (cycle === 'SSD_C1') {
+                return isBogyoSoftAvailableForCycle('SSD_1', basis) && isBogyoSoftAvailableForCycle('SSD_1_B', basis);
+            }
+            if (cycle === 'SSD_C3') {
+                return isBogyoSoftAvailableForCycle('SSD_3_B', basis) && isBogyoSoftAvailableForCycle('SSD_4', basis);
+            }
+
+            const cycleSpr = getCurrentBogyoSprValues()[cycle];
+            if (!cycleSpr || typeof cycleSpr !== 'object') return false;
+            const rows = (currentTimeDataList || []).filter(td => td.ssdGroup === cycle);
+            const requiredServices = new Set();
+            rows.forEach(td => {
+                const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                const blocks = basis === 'required' ? (Number(td.required) || 0) : (Number(td.accepted) || 0);
+                if (serviceKey && blocks > 0) requiredServices.add(serviceKey);
+            });
+
+            let hasAnySpr = false;
+            for (const serviceKey of ['van', 'car', 'dsp']) {
+                const raw = cycleSpr[serviceKey];
+                const hasSpr = raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw));
+                if (hasSpr) hasAnySpr = true;
+                if (requiredServices.has(serviceKey) && !hasSpr) return false;
+            }
+            return hasAnySpr;
         };
 
         // 左パネルのBufferは、BOGYO ON時だけ同CycleのVan SPRを使う。
@@ -2170,8 +2205,10 @@ function newFunction() {
             const overrides = getEffectiveC1C3Overrides();
             const pct = getSoftPct();
             const hardPct = getHardPct();
+            const adjustSprAvailability = getAdjustSprCycleAvailability();
             const caps = {};
             getActivePrimaryCycleKeys().forEach(sk => {
+                if (adjustSprAvailability[sk] === false) return;
                 const data = currentSSDData[sk];
                 if (!data) return;
                 const multiplier = getCycleMultiplier(sk, multipliers);
@@ -3335,8 +3372,10 @@ function newFunction() {
             const hardPct = getHardPct();
             const grocerySoftValues = getGrocerySoftValues();
             const subtract = true;
+            const adjustSprAvailability = getAdjustSprCycleAvailability();
 
             let totalReq = 0, totalAcc = 0, totalSoft = 0, totalHard = 0;
+            let availableSoftCount = 0;
             let totalGrocerySoft = 0, totalGroceryHard = 0;
 
             for (let ci = 0; ci < getActiveCycleKeys().length; ci++) {
@@ -3347,26 +3386,36 @@ function newFunction() {
                 const softAdj = softAdjustments[sk] || 0;
                 const baseAcc = getBaseAccepted(sk, d, overrides);
                 const soft = calculateCycleSoft(sk, baseAcc, adj, m, pct, overrides, subtract, softAdj, currentSSDData, multipliers);
+                const adjustSprAvailable = adjustSprAvailability[sk] !== false;
+                const softAvailable = adjustSprAvailable && isBogyoSoftAvailableForCycle(sk);
                 const hard = Math.round(soft * (1 + hardPct / 100));
                 const grocerySoft = Number(grocerySoftValues[sk]) || 0;
                 const groceryHard = Math.round(grocerySoft * (1 + hardPct / 100));
 
+                const sprEl = document.getElementById('mult-' + sk);
                 const accEl = document.getElementById('cell-acc-' + sk);
                 const softEl = document.getElementById('cell-soft-' + sk);
                 const hardEl = document.getElementById('cell-hard-' + sk);
                 const grocerySoftEl = document.getElementById('cell-grocery-soft-' + sk);
                 const groceryHardEl = document.getElementById('cell-grocery-hard-' + sk);
 
+                if (sprEl) {
+                    sprEl.value = adjustSprAvailable ? m.toFixed(1) : '';
+                    sprEl.placeholder = '-';
+                }
                 if (accEl) accEl.innerHTML = (sk === 'SSD_C1' || sk === 'SSD_C3') ? '-' : d.accepted + formatAdjustment(adj);
-                if (softEl) softEl.textContent = soft;
-                if (hardEl) hardEl.textContent = hard;
+                if (softEl) softEl.textContent = softAvailable ? soft : '-';
+                if (hardEl) hardEl.textContent = softAvailable ? hard : '-';
                 if (grocerySoftEl) grocerySoftEl.textContent = grocerySoft;
                 if (groceryHardEl) groceryHardEl.textContent = groceryHard;
 
                 totalReq += d.required;
                 totalAcc += d.accepted;
-                totalSoft += soft;
-                totalHard += hard;
+                if (softAvailable) {
+                    totalSoft += soft;
+                    totalHard += hard;
+                    availableSoftCount++;
+                }
                 totalGrocerySoft += grocerySoft;
                 totalGroceryHard += groceryHard;
             }
@@ -3380,8 +3429,8 @@ function newFunction() {
 
             if (totalReqEl) totalReqEl.textContent = totalReq;
             if (totalAccEl) totalAccEl.textContent = totalAcc;
-            if (totalSoftEl) totalSoftEl.textContent = totalSoft;
-            if (totalHardEl) totalHardEl.textContent = totalHard;
+            if (totalSoftEl) totalSoftEl.textContent = availableSoftCount > 0 ? totalSoft : '-';
+            if (totalHardEl) totalHardEl.textContent = availableSoftCount > 0 ? totalHard : '-';
             if (totalGrocerySoftEl) totalGrocerySoftEl.textContent = totalGrocerySoft;
             if (totalGroceryHardEl) totalGroceryHardEl.textContent = totalGroceryHard;
 
@@ -3389,14 +3438,20 @@ function newFunction() {
             const softReqEl = document.getElementById('summary-soft-req');
             const softAccEl = document.getElementById('summary-soft-acc');
 
-            if (softReqEl) softReqEl.textContent = softTotals.fromRequired;
-            if (softAccEl) softAccEl.textContent = softTotals.fromAccepted;
+            if (softReqEl) softReqEl.textContent = softTotals.fromRequired === null ? '-' : softTotals.fromRequired;
+            if (softAccEl) softAccEl.textContent = softTotals.fromAccepted === null ? '-' : softTotals.fromAccepted;
 
             const softGapEl = document.getElementById('summary-soft-gap');
             if (softGapEl) {
-                const softGap = softTotals.fromAccepted - softTotals.fromRequired;
-                softGapEl.textContent = (softGap >= 0 ? '+' : '') + softGap;
-                softGapEl.style.color = softGap >= 0 ? '#4CAF50' : '#f44336';
+                const hasSoftGap = softTotals.fromRequired !== null && softTotals.fromAccepted !== null;
+                if (!hasSoftGap) {
+                    softGapEl.textContent = '-';
+                    softGapEl.style.color = '#666';
+                } else {
+                    const softGap = softTotals.fromAccepted - softTotals.fromRequired;
+                    softGapEl.textContent = (softGap >= 0 ? '+' : '') + softGap;
+                    softGapEl.style.color = softGap >= 0 ? '#4CAF50' : '#f44336';
+                }
             }
 
             const pctEl = document.getElementById('pct-label');
@@ -4217,30 +4272,53 @@ function newFunction() {
         const sectionTitle = (text, color) => '<div style="display:flex;align-items:center;font-weight:bold;color:' + color + ';padding:4px 2px;margin-bottom:6px;font-size:13px;border-bottom:1px solid #eee;">' + text + '</div>';
 
         // Soft合計は基準値の比較用。Buffer・Adjust・CVP・全Soft調整は含めない。
+        // BOGYO ON時は必須/受諾それぞれに必要なSPRがあるCycleだけを合計し、灰色SPRでは補完しない。
         const calcSoftTotals = () => {
-            if (!currentSSDData) return { fromRequired: 0, fromAccepted: 0 };
+            if (!currentSSDData) return { fromRequired: null, fromAccepted: null };
 
             const multipliers = getSSDMultipliers();
+            const bogyoOn = getBogyoSprApplyEnabled();
+            const adjustSprAvailability = getAdjustSprCycleAvailability();
             let fromRequired = 0;
             let fromAccepted = 0;
+            let requiredCount = 0;
+            let acceptedCount = 0;
 
             for (let i = 0; i < getActiveCycleKeys().length; i++) {
                 const sk = getActiveCycleKeys()[i];
                 if (sk === 'SSD_C1' || sk === 'SSD_C3') continue;
+                if (adjustSprAvailability[sk] === false) continue;
                 const d = currentSSDData[sk];
                 const m = getCycleMultiplier(sk, multipliers);
-                const bogyoRequiredSoft = getBogyoSoftForCycle(sk, m, 'required');
-                const bogyoAcceptedSoft = getBogyoSoftForCycle(sk, m, 'accepted');
 
-                fromRequired += bogyoRequiredSoft === null
-                    ? Math.round((Number(d.required) || 0) * m)
-                    : bogyoRequiredSoft;
-                fromAccepted += bogyoAcceptedSoft === null
-                    ? Math.round((Number(d.accepted) || 0) * m)
-                    : bogyoAcceptedSoft;
+                if (!bogyoOn) {
+                    fromRequired += Math.round((Number(d.required) || 0) * m);
+                    fromAccepted += Math.round((Number(d.accepted) || 0) * m);
+                    requiredCount++;
+                    acceptedCount++;
+                    continue;
+                }
+
+                if (isBogyoSoftAvailableForCycle(sk, 'required')) {
+                    const bogyoRequiredSoft = getBogyoSoftForCycle(sk, m, 'required');
+                    if (bogyoRequiredSoft !== null) {
+                        fromRequired += bogyoRequiredSoft;
+                        requiredCount++;
+                    }
+                }
+                if (isBogyoSoftAvailableForCycle(sk, 'accepted')) {
+                    const bogyoAcceptedSoft = getBogyoSoftForCycle(sk, m, 'accepted');
+                    if (bogyoAcceptedSoft !== null) {
+                        fromAccepted += bogyoAcceptedSoft;
+                        acceptedCount++;
+                    }
+                }
             }
 
-            return { fromRequired, fromAccepted };
+            return {
+                fromRequired: requiredCount > 0 ? fromRequired : null,
+                fromAccepted: acceptedCount > 0 ? fromAccepted : null
+            };
         };
 
         // =====================================================
@@ -4609,25 +4687,43 @@ function newFunction() {
             return { keys, map };
         };
 
-        const computeBogyoAdjustSpr = (cycle, serviceHours, fallbackSpr) => {
+        const computeBogyoAdjustSpr = (cycle, serviceHours) => {
             const cycleSpr = getCurrentBogyoSprValues()[cycle] || {};
-            const hasBogyoSpr = ['van', 'car', 'dsp'].some(serviceKey => {
-                const raw = cycleSpr[serviceKey];
-                return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw));
-            });
-            if (!hasBogyoSpr) return 0;
-
             let totalHours = 0;
             let weightedSpr = 0;
-            ['van', 'car', 'dsp'].forEach(serviceKey => {
+
+            for (const serviceKey of ['van', 'car', 'dsp']) {
                 const hours = Number(serviceHours?.[serviceKey]) || 0;
-                if (hours <= 0) return;
-                const bogyoSpr = Number(cycleSpr[serviceKey]);
-                const spr = Number.isFinite(bogyoSpr) ? bogyoSpr : fallbackSpr;
+                if (hours <= 0) continue;
+                const rawBogyoSpr = cycleSpr[serviceKey];
+                if (rawBogyoSpr === undefined || rawBogyoSpr === null || rawBogyoSpr === '') return null;
+                const bogyoSpr = Number(rawBogyoSpr);
+                if (!Number.isFinite(bogyoSpr)) return null;
                 totalHours += hours;
-                weightedSpr += hours * spr;
+                weightedSpr += hours * bogyoSpr;
+            }
+            return totalHours > 0 ? Math.round((weightedSpr / totalHours) * 10) / 10 : null;
+        };
+
+        // Adjust SPR方式がBOGYOのとき、参照SPRが揃うCycleだけを利用可能とする。
+        const getAdjustSprCycleAvailability = () => {
+            const availability = {};
+            const primaryKeys = getActivePrimaryCycleKeys();
+            if (getAdjustSprMethod() !== 'bogyo') {
+                getActiveCycleKeys().forEach(cycle => { availability[cycle] = true; });
+                return availability;
+            }
+
+            const basis = getSprCalcBasis();
+            const serviceHours = buildBogyoServiceHourMatrix(basis, false);
+            primaryKeys.forEach(cycle => {
+                availability[cycle] = computeBogyoAdjustSpr(cycle, serviceHours.map[cycle] || {}) !== null;
             });
-            return totalHours > 0 ? Math.round((weightedSpr / totalHours) * 10) / 10 : 0;
+            if (!isEightSectorMode()) {
+                availability.SSD_C1 = availability.SSD_1 === true && availability.SSD_1_B === true;
+                availability.SSD_C3 = availability.SSD_3_B === true && availability.SSD_4 === true;
+            }
+            return availability;
         };
 
         // === adjust Vol Gap 計算（純関数 / 検証用に自己完結）===
@@ -4765,12 +4861,6 @@ function newFunction() {
             const cvpVol = getCvpVol();
             const applyOn = getSprCalcApply();
             const offCycleSpr = getSSDMultipliers();
-            const sprBackup = getSprCalcMultBackup();
-            const getFallbackCycleSpr = (cycleKey) => {
-                const backupValue = Number(sprBackup[cycleKey]);
-                if (applyOn && Number.isFinite(backupValue)) return backupValue;
-                return Number(offCycleSpr[cycleKey]) || 0;
-            };
             const getVolumeSprRow = (cycleKey) => {
                 if (applyOn && adjustSprMethod === 'length') return sprMap[cycleKey] || {};
                 const cycleSpr = Number(offCycleSpr[cycleKey]) || 0;
@@ -4780,8 +4870,8 @@ function newFunction() {
             };
             const computeCycleGap = (cycleKey, blocksByLen, serviceHoursByType, cvp) => {
                 if (applyOn && adjustSprMethod === 'bogyo') {
-                    const fallbackSpr = getFallbackCycleSpr(cycleKey);
-                    const bogyoSpr = computeBogyoAdjustSpr(cycleKey, serviceHoursByType, fallbackSpr);
+                    const bogyoSpr = computeBogyoAdjustSpr(cycleKey, serviceHoursByType);
+                    if (bogyoSpr === null) return null;
                     const row = {};
                     lengths.forEach(length => { row[length] = bogyoSpr; });
                     return computeAdjGapRow(blocksByLen, row, lengths, cvp);
@@ -4802,42 +4892,53 @@ function newFunction() {
                 '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;white-space:normal;line-height:1.1;">adjust Vol Gap</span>' +
                 '</div>';
 
-            let volumeGrand = 0, cvpVolGrand = 0, adjVolumeGrand = 0, adjustSprBlocksGrand = 0;
+            let volumeGrand = 0, cvpVolGrand = 0, gapGrand = 0, adjGapGrand = 0, adjustSprBlocksGrand = 0;
+            let baseAvailableCount = 0, adjAvailableCount = 0;
 
             keys.forEach(k => {
                 const cvp = cvpVol[k] || 0;
                 const base = computeCycleGap(k, map[k] || {}, bogyoServiceHours.map[k] || {}, cvp);
-                const spr = base.spr;
-                const volume = base.volume;
-                const gap = base.gap;
                 const adj = computeCycleGap(k, adjMatrix.map[k] || {}, adjustedBogyoServiceHours.map[k] || {}, cvp);
-                if (!(applyOn && adjustSprMethod === 'bogyo') || spr > 0) adjustSprBlocksGrand += base.blocks;
-                volumeGrand += volume;
+                const baseAvailable = base !== null;
+                const adjAvailable = adj !== null;
+                const spr = baseAvailable ? base.spr : 0;
+                const volume = baseAvailable ? base.volume : 0;
+                const gap = baseAvailable ? base.gap : 0;
+
                 cvpVolGrand += cvp;
-                adjVolumeGrand += adj.volume;
+                if (baseAvailable) {
+                    baseAvailableCount++;
+                    adjustSprBlocksGrand += base.blocks;
+                    volumeGrand += volume;
+                    gapGrand += gap;
+                }
+                if (adjAvailable) {
+                    adjAvailableCount++;
+                    adjGapGrand += adj.gap;
+                }
 
                 html += '<div style="' + gapCols + '">' +
                     '<span style="' + nameCell + '">' + escapeHtml(ssdLabel(k)) + '</span>' +
-                    '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (spr > 0 ? '#E64A19' : '#bbb') + ';">' + (spr > 0 ? spr.toFixed(1) : '-') + '</span>' +
-                    '<span style="' + cellBase + 'font-weight:bold;color:#333;border:1px solid #eee;">' + volume + '</span>' +
+                    '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (baseAvailable && spr > 0 ? '#E64A19' : '#bbb') + ';">' + (baseAvailable && spr > 0 ? spr.toFixed(1) : '-') + '</span>' +
+                    '<span style="' + cellBase + 'font-weight:bold;color:' + (baseAvailable ? '#333' : '#bbb') + ';border:1px solid #eee;">' + (baseAvailable ? volume : '-') + '</span>' +
                     '<span style="' + cellBase + 'color:#333;border:1px solid #eee;">' + (cvp > 0 ? cvp : '-') + '</span>' +
-                    '<span style="' + cellBase + 'font-weight:bold;background:' + (cvp > 0 ? (gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (cvp > 0 ? (gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvp > 0 ? (gap > 0 ? '+' + gap : gap) : '-') + '</span>' +
-                    '<span style="' + cellBase + 'background:' + (cvp > 0 && spr > 0 ? (gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (cvp > 0 && spr > 0 ? (gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvp > 0 && spr > 0 ? formatSigned1(gap / spr) : '-') + '</span>' +
-                    '<span style="' + cellBase + 'font-weight:bold;background:' + (cvp > 0 ? (adj.gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (cvp > 0 ? (adj.gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvp > 0 ? (adj.gap > 0 ? '+' + adj.gap : adj.gap) : '-') + '</span>' +
+                    '<span style="' + cellBase + 'font-weight:bold;background:' + (baseAvailable && cvp > 0 ? (gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (baseAvailable && cvp > 0 ? (gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (baseAvailable && cvp > 0 ? (gap > 0 ? '+' + gap : gap) : '-') + '</span>' +
+                    '<span style="' + cellBase + 'background:' + (baseAvailable && cvp > 0 && spr > 0 ? (gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (baseAvailable && cvp > 0 && spr > 0 ? (gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (baseAvailable && cvp > 0 && spr > 0 ? formatSigned1(gap / spr) : '-') + '</span>' +
+                    '<span style="' + cellBase + 'font-weight:bold;background:' + (adjAvailable && cvp > 0 ? (adj.gap < 0 ? '#ffebee' : '#e8f5e9') : '#fafafa') + ';color:' + (adjAvailable && cvp > 0 ? (adj.gap < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (adjAvailable && cvp > 0 ? (adj.gap > 0 ? '+' + adj.gap : adj.gap) : '-') + '</span>' +
                     '</div>';
             });
 
-            const gapGrand = volumeGrand - cvpVolGrand;
-            const adjGapGrand = adjVolumeGrand - cvpVolGrand;
-            const grandAdjustSpr = adjustSprBlocksGrand > 0 ? volumeGrand / adjustSprBlocksGrand : 0;
+            const hasBaseTotal = baseAvailableCount > 0;
+            const hasAdjTotal = adjAvailableCount > 0;
+            const grandAdjustSpr = hasBaseTotal && adjustSprBlocksGrand > 0 ? volumeGrand / adjustSprBlocksGrand : 0;
             html += '<div style="' + gapCols + 'margin-top:2px;border-top:2px solid #eee;">' +
                 '<span style="' + cellBase + 'text-align:left;font-weight:bold;color:#333;">合計</span>' +
                 '<span style="' + cellBase + 'background:#fffde7;">' + (grandAdjustSpr > 0 ? grandAdjustSpr.toFixed(1) : '-') + '</span>' +
-                '<span style="' + cellBase + 'font-weight:bold;color:#333;background:#fffde7;">' + volumeGrand + '</span>' +
+                '<span style="' + cellBase + 'font-weight:bold;color:' + (hasBaseTotal ? '#333' : '#bbb') + ';background:#fffde7;">' + (hasBaseTotal ? volumeGrand : '-') + '</span>' +
                 '<span style="' + cellBase + 'font-weight:bold;color:#333;background:#fffde7;">' + (cvpVolGrand > 0 ? cvpVolGrand : '-') + '</span>' +
-                '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 ? (gapGrand > 0 ? '+' + gapGrand : gapGrand) : '-') + '</span>' +
-                '<span style="' + cellBase + 'background:#fffde7;color:' + (cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 && grandAdjustSpr > 0 ? formatSigned1(gapGrand / grandAdjustSpr) : '-') + '</span>' +
-                '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (cvpVolGrand > 0 ? (adjGapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 ? (adjGapGrand > 0 ? '+' + adjGapGrand : adjGapGrand) : '-') + '</span>' +
+                '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (hasBaseTotal && cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (hasBaseTotal && cvpVolGrand > 0 ? (gapGrand > 0 ? '+' + gapGrand : gapGrand) : '-') + '</span>' +
+                '<span style="' + cellBase + 'background:#fffde7;color:' + (hasBaseTotal && cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (hasBaseTotal && cvpVolGrand > 0 && grandAdjustSpr > 0 ? formatSigned1(gapGrand / grandAdjustSpr) : '-') + '</span>' +
+                '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (hasAdjTotal && cvpVolGrand > 0 ? (adjGapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (hasAdjTotal && cvpVolGrand > 0 ? (adjGapGrand > 0 ? '+' + adjGapGrand : adjGapGrand) : '-') + '</span>' +
                 '</div>';
 
             // ---- Block数 ----
@@ -5025,15 +5126,12 @@ function newFunction() {
                 const bogyoServiceHours = buildBogyoServiceHourMatrix(basis, false);
                 const sprMap = getSprCalcLenSpr();
                 const mv = getSSDMultipliers();
-                const backup = getSprCalcMultBackup();
                 let changed = false;
 
                 keys.forEach(k => {
                     let v = 0;
                     if (adjustSprMethod === 'bogyo') {
-                        const backupValue = Number(backup[k]);
-                        const fallbackSpr = Number.isFinite(backupValue) ? backupValue : (Number(mv[k]) || 0);
-                        v = computeBogyoAdjustSpr(k, bogyoServiceHours.map[k] || {}, fallbackSpr);
+                        v = computeBogyoAdjustSpr(k, bogyoServiceHours.map[k] || {});
                     } else {
                         const row = map[k] || {};
                         const sprRow = sprMap[k] || {};
@@ -5045,7 +5143,7 @@ function newFunction() {
                         });
                         if (blocks > 0 && vol > 0) v = Math.round((vol / blocks) * 10) / 10;
                     }
-                    if (v <= 0) return;
+                    if (v === null || v <= 0) return;
 
                     if (mv[k] !== v) { mv[k] = v; changed = true; }
                     const el = document.getElementById('mult-' + k);
@@ -5150,6 +5248,7 @@ function newFunction() {
                 ? '80px 60px 70px 70px 70px 70px 70px'
                 : '80px 60px 70px 70px 70px';
             const currentBogyoSprValues = getBogyoSprValues(bogyoSprDate, bogyoSprNode);
+            const adjustSprAvailability = getAdjustSprCycleAvailability();
             const hasStandardParcel = currentTimeDataList.some(td =>
                 String(td.serviceType || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase() === 'standard parcel'
             );
@@ -5159,10 +5258,11 @@ function newFunction() {
             let sprInputRows = '';
             for (let si = 0; si < getActivePrimaryCycleKeys().length; si++) {
                 const sk2 = getActivePrimaryCycleKeys()[si];
+                const adjustSprAvailable = adjustSprAvailability[sk2] !== false;
                 sprInputRows +=
                     '<div style="display:grid;grid-template-columns:' + sprInputGridColumns + ';gap:4px;align-items:center;margin:4px 0;">' +
                     '<label style="font-size:11px;color:#555;font-weight:bold;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(ssdLabel(sk2)) + '</label>' +
-                    '<input type="number" class="spr-source-standard" id="mult-' + sk2 + '" value="' + (multipliers[sk2] || 1).toFixed(1) + '" step="0.1" min="0" max="100"' +
+                    '<input type="number" class="spr-source-standard" id="mult-' + sk2 + '" value="' + (adjustSprAvailable ? (multipliers[sk2] || 1).toFixed(1) : '') + '" step="0.1" min="0" max="100" placeholder="-"' +
                     ' style="width:100%;padding:4px;border:1px solid #ccc;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;" />' +
                     '<input type="number" class="spr-source-bogyo" id="bogyo-spr-van-' + sk2 + '" value="' + formatBogyoSprValue(currentBogyoSprValues[sk2]?.van) + '" step="0.01" min="0" max="100" placeholder="-"' +
                     ' style="width:100%;padding:4px;border:1px solid #90CAF9;border-radius:4px;text-align:center;font-size:12px;box-sizing:border-box;color:#1565C0;font-weight:bold;" />' +
@@ -5182,6 +5282,7 @@ function newFunction() {
             // ---- 中パネル：Cycle別行 ----
             let ssdRowsHtml = '';
             let totalReq = 0, totalAcc = 0, totalSoft = 0, totalHard = 0;
+            let availableSoftCount = 0;
             const grocerySoftValues = getGrocerySoftValues();
             let totalGrocerySoft = 0, totalGroceryHard = 0;
 
@@ -5193,14 +5294,18 @@ function newFunction() {
                 const softAdj = softAdjustments[sk] || 0;
                 const baseAcc = getBaseAccepted(sk, d, overrides);
                 const soft = calculateCycleSoft(sk, baseAcc, adj, m, pct, overrides, subtract, softAdj, currentSSDData, multipliers);
+                const softAvailable = adjustSprAvailability[sk] !== false && isBogyoSoftAvailableForCycle(sk);
                 const hard = Math.round(soft * (1 + hardPct / 100));
                 const grocerySoft = Number(grocerySoftValues[sk]) || 0;
                 const groceryHard = Math.round(grocerySoft * (1 + hardPct / 100));
 
                 totalReq += d.required;
                 totalAcc += d.accepted;
-                totalSoft += soft;
-                totalHard += hard;
+                if (softAvailable) {
+                    totalSoft += soft;
+                    totalHard += hard;
+                    availableSoftCount++;
+                }
                 totalGrocerySoft += grocerySoft;
                 totalGroceryHard += groceryHard;
 
@@ -5209,11 +5314,11 @@ function newFunction() {
                     '<span style="font-weight:bold;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(ssdLabel(sk)) + '</span>' +
                     '<span style="color:#FF9800;font-weight:bold;text-align:center;">' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '-' : d.required) + '</span>' +
                     '<span id="cell-acc-' + sk + '" style="color:#4CAF50;font-weight:bold;text-align:center;">' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '-' : d.accepted + formatAdjustment(adj)) + '</span>' +
-                    '<span id="cell-soft-' + sk + '" style="color:#2196F3;font-weight:bold;text-align:center;">' + soft + '</span>' +
+                    '<span id="cell-soft-' + sk + '" style="color:#2196F3;font-weight:bold;text-align:center;">' + (softAvailable ? soft : '-') + '</span>' +
                     (showGroceryCaps
                         ? '<span id="cell-grocery-soft-' + sk + '" style="color:#00897B;font-weight:bold;text-align:center;">' + grocerySoft + '</span>'
                         : '') +
-                    '<span id="cell-hard-' + sk + '" style="color:#9C27B0;font-weight:bold;text-align:center;">' + hard + '</span>' +
+                    '<span id="cell-hard-' + sk + '" style="color:#9C27B0;font-weight:bold;text-align:center;">' + (softAvailable ? hard : '-') + '</span>' +
                     (showGroceryCaps
                         ? '<span id="cell-grocery-hard-' + sk + '" style="color:#5D4037;font-weight:bold;text-align:center;">' + groceryHard + '</span>'
                         : '') +
@@ -5225,11 +5330,11 @@ function newFunction() {
                 '<span style="font-weight:bold;font-size:11px;color:#333;">合計</span>' +
                 '<span id="total-req" style="color:#FF9800;font-weight:bold;text-align:center;">' + totalReq + '</span>' +
                 '<span id="total-acc" style="color:#4CAF50;font-weight:bold;text-align:center;">' + totalAcc + '</span>' +
-                '<span id="total-soft" style="color:#2196F3;font-weight:bold;text-align:center;">' + totalSoft + '</span>' +
+                '<span id="total-soft" style="color:#2196F3;font-weight:bold;text-align:center;">' + (availableSoftCount > 0 ? totalSoft : '-') + '</span>' +
                 (showGroceryCaps
                     ? '<span id="total-grocery-soft" style="color:#00897B;font-weight:bold;text-align:center;">' + totalGrocerySoft + '</span>'
                     : '') +
-                '<span id="total-hard" style="color:#9C27B0;font-weight:bold;text-align:center;">' + totalHard + '</span>' +
+                '<span id="total-hard" style="color:#9C27B0;font-weight:bold;text-align:center;">' + (availableSoftCount > 0 ? totalHard : '-') + '</span>' +
                 (showGroceryCaps
                     ? '<span id="total-grocery-hard" style="color:#5D4037;font-weight:bold;text-align:center;">' + totalGroceryHard + '</span>'
                     : '') +
@@ -5341,6 +5446,12 @@ function newFunction() {
                 '</div>';
 
             const softTotals = calcSoftTotals();
+            const softRequiredText = softTotals.fromRequired === null ? '-' : softTotals.fromRequired;
+            const softAcceptedText = softTotals.fromAccepted === null ? '-' : softTotals.fromAccepted;
+            const hasSoftGap = softTotals.fromRequired !== null && softTotals.fromAccepted !== null;
+            const softGap = hasSoftGap ? softTotals.fromAccepted - softTotals.fromRequired : null;
+            const softGapText = hasSoftGap ? (softGap >= 0 ? '+' : '') + softGap : '-';
+            const softGapColor = hasSoftGap ? (softGap >= 0 ? '#4CAF50' : '#f44336') : '#666';
             const pctLabelText = pct === 0 ? '' : ' ' + (pct > 0 ? '+' : '') + pct + '%';
             const pctLabelColor = pct > 0 ? '#2196F3' : '#f44336';
 
@@ -5464,18 +5575,18 @@ function newFunction() {
                 '<div style="background:#e8f5e9;padding:8px 10px;border-radius:5px;margin-bottom:10px;">' +
                 '<div style="display:grid;grid-template-columns:1fr auto;align-items:center;margin:4px 0;">' +
                 '<span>必須合計: <strong style="color:#F57C00;">' + totalRequired + '</strong></span>' +
-                '<span style="font-size:11px;color:#666;">Soft: <strong id="summary-soft-req" style="color:#2196F3;">' + softTotals.fromRequired + '</strong></span>' +
+                '<span style="font-size:11px;color:#666;">Soft: <strong id="summary-soft-req" style="color:#2196F3;">' + softRequiredText + '</strong></span>' +
                 '</div>' +
                 '<div style="display:grid;grid-template-columns:1fr auto;align-items:center;margin:4px 0;">' +
                 '<span>受諾済み: <strong style="color:#2e7d32;">' + totalAccepted + '</strong>' +
                 '<span style="margin-left:8px;font-size:11px;color:#666;">Fill Rate: <strong style="color:' + fillRateColor + ';">' + fillRateText + '</strong></span>' +
                 '</span>' +
-                '<span style="font-size:11px;color:#666;">Soft: <strong id="summary-soft-acc" style="color:#2196F3;">' + softTotals.fromAccepted + '</strong></span>' +
+                '<span style="font-size:11px;color:#666;">Soft: <strong id="summary-soft-acc" style="color:#2196F3;">' + softAcceptedText + '</strong></span>' +
                 '</div>' +
                 vanCarHtml +
                 '<div style="display:grid;grid-template-columns:1fr auto;align-items:center;margin:4px 0;padding-top:5px;border-top:1px solid #c8e6c9;">' +
                 '<span>Gap: <strong style="color:' + diffColor + ';">' + (diff >= 0 ? '+' : '') + diff + '</strong></span>' +
-                '<span style="font-size:11px;color:#666;">Soft Gap: <strong id="summary-soft-gap" style="color:' + (softTotals.fromAccepted - softTotals.fromRequired >= 0 ? '#4CAF50' : '#f44336') + ';">' + (softTotals.fromAccepted - softTotals.fromRequired >= 0 ? '+' : '') + (softTotals.fromAccepted - softTotals.fromRequired) + '</strong></span>' +
+                '<span style="font-size:11px;color:#666;">Soft Gap: <strong id="summary-soft-gap" style="color:' + softGapColor + ';">' + softGapText + '</strong></span>' +
                 '</div>' +
                 '</div>' +
                 '<div style="display:grid;grid-template-columns:' + midGridColumns + ';gap:6px;margin-bottom:5px;padding:3px 5px;font-weight:bold;color:#666;font-size:10px;">' +
@@ -6205,6 +6316,7 @@ function newFunction() {
                             if (input) input.value = formatBogyoSprValue(cycleValues[type]);
                         });
                     });
+                    renderSprCalcBody();
                     refreshCycleValues();
                     if (groceryVisibilityChanged) {
                         lastRenderSignature = '';
