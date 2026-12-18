@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SchedulingUI
 // @namespace    https://github.com/yuyna-amazon/SchedulingUI
-// @version      24.5
+// @version      25.0
 // @description  Amazon Logistics SchedulingUI
 // @author       yuyna
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=amazon.com
@@ -57,6 +57,8 @@ async function initBogyoSprReference() {
         && Date.now() - savedRequest.requestedAt < 5 * 60 * 1000;
     const targetDate = params.get('suiDate') || (savedRequestIsFresh ? savedRequest.date : '');
     const targetNode = (params.get('suiNode') || (savedRequestIsFresh ? savedRequest.node : '') || '').trim().toUpperCase();
+    let selectedSprNode = targetNode;
+    let hasGroceryNode = false;
     const requestId = params.get('suiRequest') || (savedRequestIsFresh ? savedRequest.requestId : '');
     if (!targetDate || !targetNode || !requestId) return;
 
@@ -66,6 +68,7 @@ async function initBogyoSprReference() {
 
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const normalizeText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const normalizeNodeName = (value) => normalizeText(value).toUpperCase().replace(/[\s-]+/g, '_');
     const normalizeHeader = (value) => normalizeText(value).toLowerCase();
     const normalizeDateKey = (value) => {
         const match = /(\d{4})\D+(\d{1,2})\D+(\d{1,2})/.exec(normalizeText(value));
@@ -101,22 +104,21 @@ async function initBogyoSprReference() {
     };
     const findSelectedToken = (value) => Array.from(document.querySelectorAll('[role="group"][aria-label]'))
         .find(token => isVisible(token) &&
-            normalizeText(token.getAttribute('aria-label')).toUpperCase() === String(value).toUpperCase());
+            normalizeNodeName(token.getAttribute('aria-label')) === normalizeNodeName(value));
     const clearOtherNodeTokens = async () => {
-        const stationPattern = /^[A-Z0-9]{3,8}$/;
+        const stationPattern = /^[A-Z0-9]{3,8}(?:_(?:NON_)?GROCERY)?$/;
         const tokens = Array.from(document.querySelectorAll('[role="group"][aria-label]'))
             .filter(token => isVisible(token))
-            .filter(token => stationPattern.test(normalizeText(token.getAttribute('aria-label')).toUpperCase()))
-            .filter(token => normalizeText(token.getAttribute('aria-label')).toUpperCase() !== targetNode);
+            .filter(token => stationPattern.test(normalizeNodeName(token.getAttribute('aria-label'))));
         for (const token of tokens) {
-            const label = normalizeText(token.getAttribute('aria-label')).toUpperCase();
+            const label = normalizeNodeName(token.getAttribute('aria-label'));
             const dismissButton = token.querySelector('button, [role="button"]');
             if (!dismissButton) continue;
             clickLikeUser(dismissButton);
             await waitFor(() => {
                 const current = Array.from(document.querySelectorAll('[role="group"][aria-label]'))
                     .find(candidate => isVisible(candidate) &&
-                        normalizeText(candidate.getAttribute('aria-label')).toUpperCase() === label);
+                        normalizeNodeName(candidate.getAttribute('aria-label')) === label);
                 return current ? null : true;
             }, 5000);
             await sleep(300);
@@ -142,13 +144,21 @@ async function initBogyoSprReference() {
         return choices.filter(element => normalizeText(element.getAttribute('aria-label') || element.textContent));
     };
     const findVisibleDropdownChoice = (trigger, value) => {
-        const expected = normalizeText(value).toUpperCase();
-        return findVisibleDropdownChoices(trigger)
-            .find(element => normalizeText(element.getAttribute('aria-label') || element.textContent).toUpperCase() === expected) || null;
+        const expected = normalizeNodeName(value);
+        const preferred = expected + '_NON_GROCERY';
+        const grocery = expected + '_GROCERY';
+        const choices = findVisibleDropdownChoices(trigger);
+        hasGroceryNode = choices.some(element =>
+            normalizeNodeName(element.getAttribute('aria-label') || element.textContent) === grocery
+        );
+        return choices.find(element =>
+            normalizeNodeName(element.getAttribute('aria-label') || element.textContent) === preferred
+        ) || choices.find(element =>
+            normalizeNodeName(element.getAttribute('aria-label') || element.textContent) === expected
+        ) || null;
     };
     const selectBogyoNode = async () => {
         await clearOtherNodeTokens();
-        if (findSelectedToken(targetNode)) return;
         const getReadyNodeButton = () => {
             const button = findVisibleButtonByText(/^select\s+nodes?$/i);
             if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return null;
@@ -173,14 +183,68 @@ async function initBogyoSprReference() {
         }
         if (!dropdownOpen) throw new Error('Nodeのドロップダウンが開きませんでした');
 
-        const nodeOption = await waitFor(() => findVisibleDropdownChoice(dropdownOpen, targetNode), 10000);
-        if (!nodeOption) throw new Error('Node「' + targetNode + '」が候補に見つかりませんでした');
-        await sleep(300);
+        let nodeOption = await waitFor(() => findVisibleDropdownChoice(dropdownOpen, targetNode), 10000);
+        if (!nodeOption) throw new Error('Node「' + targetNode + '」または「' + targetNode + '_NON_GROCERY」が候補に見つかりませんでした');
+        // 候補一覧の遅延更新を待ち、NON_GROCERYを含む最新候補から選び直す。
+        await sleep(800);
+        nodeOption = findVisibleDropdownChoice(dropdownOpen, targetNode);
+        if (!nodeOption) throw new Error('Node候補の読み込み完了後に対象Stationを確認できませんでした');
+        selectedSprNode = normalizeNodeName(nodeOption.getAttribute('aria-label') || nodeOption.textContent) || targetNode;
         clickLikeUser(nodeOption);
 
-        const selected = await waitFor(() => findSelectedToken(targetNode), 10000);
-        if (!selected) throw new Error('Node「' + targetNode + '」を選択できませんでした');
+        const selected = await waitFor(() => findSelectedToken(selectedSprNode), 10000);
+        if (!selected) throw new Error('Node「' + selectedSprNode + '」を選択できませんでした');
         await sleep(300);
+    };
+    const waitForCapUpliftLoading = async (expectedStation = '') => {
+        let readySince = 0;
+        const ready = await waitFor(() => {
+            const visibleTables = Array.from(document.querySelectorAll('table')).filter(table => isVisible(table));
+            const loadingIndicatorVisible = Array.from(document.querySelectorAll(
+                '[role="progressbar"],[aria-busy="true"],[aria-label*="loading" i],[role="status"]'
+            )).some(element => {
+                if (!isVisible(element)) return false;
+                if (element.getAttribute('aria-busy') === 'true') return true;
+                const text = normalizeText(element.getAttribute('aria-label') || element.textContent);
+                return /loading/i.test(text);
+            });
+            // BOGYOは通常のtd内へ「Loading Cap Uplift data...」等を表示するため、表本文も確認する。
+            const loadingTextVisible = visibleTables.some(table => /\bloading\b/i.test(normalizeText(table.textContent)));
+            const loadingVisible = loadingIndicatorVisible || loadingTextVisible;
+            const capUpliftTab = document.querySelector('button[data-testid="CAP_UPLIFT"]') ||
+                Array.from(document.querySelectorAll('button[role="tab"]'))
+                    .find(button => normalizeText(button.textContent) === 'Cap Uplift');
+            const capUpliftSelected = !!(capUpliftTab && capUpliftTab.getAttribute('aria-selected') === 'true');
+            const nodeButton = findVisibleButtonByText(/^select\s+nodes?$/i);
+            const nodeReady = !!(nodeButton && !nodeButton.disabled && nodeButton.getAttribute('aria-disabled') !== 'true');
+            const sprTableReady = visibleTables.some(table => {
+                const headers = Array.from(table.querySelectorAll('thead th')).map(th => normalizeHeader(th.textContent));
+                const hasRequiredHeaders = ['ofd date', 'station', 'cycle name', 'service type', 'spr']
+                    .every(header => headers.includes(header));
+                if (!hasRequiredHeaders) return false;
+                const stationIndex = headers.indexOf('station');
+                return Array.from(table.querySelectorAll('tbody tr')).some(row => {
+                    const text = normalizeText(row.textContent);
+                    if (row.querySelectorAll('td').length === 0 || text === '' ||
+                        /\bloading\b/i.test(text) || /no\s+(data|records)/i.test(text)) return false;
+                    if (!expectedStation) return true;
+                    const cells = row.querySelectorAll('td');
+                    const station = normalizeNodeName(cells[stationIndex]?.textContent);
+                    return station === normalizeNodeName(expectedStation) || station === targetNode;
+                });
+            });
+            if (!capUpliftSelected || loadingVisible || !nodeReady || !sprTableReady) {
+                readySince = 0;
+                return null;
+            }
+            if (!readySince) readySince = Date.now();
+            return Date.now() - readySince >= 1500 ? true : null;
+        }, 30000, 150);
+        if (!ready) {
+            throw new Error(expectedStation
+                ? 'Node「' + expectedStation + '」選択後のCap Upliftデータ読込完了を確認できませんでした'
+                : 'Cap UpliftのLoading完了を確認できませんでした');
+        }
     };
     const prepareBogyoSprView = async () => {
         const capUpliftTab = await waitFor(() =>
@@ -192,12 +256,14 @@ async function initBogyoSprReference() {
         if (capUpliftTab.getAttribute('aria-selected') !== 'true') {
             clickLikeUser(capUpliftTab);
             const selected = await waitFor(() => {
-                const current = document.querySelector('button[data-testid="CAP_UPLIFT"]');
+                const current = document.querySelector('button[data-testid="CAP_UPLIFT"]') ||
+                    Array.from(document.querySelectorAll('button[role="tab"]'))
+                        .find(button => normalizeText(button.textContent) === 'Cap Uplift');
                 return current && current.getAttribute('aria-selected') === 'true';
             }, 10000);
             if (!selected) throw new Error('Cap Upliftタブへ切り替えられませんでした');
         }
-        await sleep(500);
+        await waitForCapUpliftLoading();
 
         await selectBogyoNode();
         const nodeButton = findVisibleButtonByText(/^select\s+nodes?$/i);
@@ -208,7 +274,8 @@ async function initBogyoSprReference() {
                 return current && current.getAttribute('aria-expanded') !== 'true';
             }, 5000);
         }
-        await sleep(500);
+        // Node変更後にCap Uplift／Reference表が再読込されるため、選択Stationの行が出るまで再度待つ。
+        await waitForCapUpliftLoading(selectedSprNode);
     };
     let observedSprStations = [];
     const readSprTable = () => {
@@ -235,7 +302,8 @@ async function initBogyoSprReference() {
             observedSprStations = Array.from(new Set(observedSprStations.concat(pageStations)));
             const matchingRows = dateRows.filter(row => {
                 const cells = row.querySelectorAll('td');
-                return normalizeText(cells[stationIndex]?.textContent).toUpperCase() === targetNode;
+                const station = normalizeNodeName(cells[stationIndex]?.textContent);
+                return station === selectedSprNode || station === targetNode;
             });
             return { table, matchingRows, cycleIndex, serviceIndex, sprIndex };
         }
@@ -304,12 +372,13 @@ async function initBogyoSprReference() {
         const values = await collectSprValuesAcrossPages();
         if (!Object.keys(values).length) {
             const observed = observedSprStations.length ? '（表のStation: ' + observedSprStations.join(', ') + '）' : '';
-            throw new Error('OFD Date「' + targetDate + '」・Station「' + targetNode + '」のVan・Car・DSP SPRが見つかりませんでした' + observed);
+            throw new Error('OFD Date「' + targetDate + '」・Station「' + selectedSprNode + '」のVan・Car・DSP SPRが見つかりませんでした' + observed);
         }
         GM_setValue(resultStorageKey, JSON.stringify({
             requestId,
             date: targetDate,
             node: targetNode,
+            hasGroceryNode,
             values,
             completedAt: Date.now()
         }));
@@ -349,6 +418,7 @@ async function initBogyoCapSetAutomation() {
     const requestedByUrl = params.get('suiAuto') === '1';
     const targetDate = params.get('suiDate') || (savedRequestIsFresh ? savedRequest.date : '');
     const targetNode = (params.get('suiNode') || (savedRequestIsFresh ? savedRequest.node : '') || '').trim().toUpperCase();
+    let selectedCapSetNode = targetNode;
     const targetCaps = savedRequestIsFresh && savedRequest.caps && typeof savedRequest.caps === 'object'
         ? savedRequest.caps
         : {};
@@ -365,6 +435,7 @@ async function initBogyoCapSetAutomation() {
 
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const normalizeText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const normalizeNodeName = (value) => normalizeText(value).toUpperCase().replace(/[\s-]+/g, '_');
     const isVisible = (element) => !!(element && (element.offsetWidth || element.offsetHeight || element.getClientRects().length));
     const waitFor = async (getter, timeoutMs = 30000, intervalMs = 150) => {
         const startedAt = Date.now();
@@ -451,16 +522,51 @@ async function initBogyoCapSetAutomation() {
         return null;
     };
 
+    const waitForCapSetUpliftReady = async (expectedStation = '') => {
+        let readySince = 0;
+        const ready = await waitFor(() => {
+            const capTab = document.querySelector('button[data-testid="CAP_UPLIFT"]') || findTextControl('Cap Uplift');
+            const tabSelected = !!(capTab && (capTab.getAttribute('aria-selected') === 'true' || capTab.classList.contains('awsui_tabs-tab-active')));
+            const visibleTables = Array.from(document.querySelectorAll('table')).filter(table => isVisible(table));
+            const loadingVisible = visibleTables.some(table => /\bloading\b/i.test(normalizeText(table.textContent))) ||
+                Array.from(document.querySelectorAll('[role="progressbar"],[aria-busy="true"],[aria-label*="loading" i],[role="status"]'))
+                    .some(element => isVisible(element) &&
+                        (element.getAttribute('aria-busy') === 'true' || /loading/i.test(normalizeText(element.getAttribute('aria-label') || element.textContent))));
+            const dateButton = findInteractableButtonByText(/^select\s+ofd\s+dates?$/i);
+            const nodeButton = findInteractableButtonByText(/^select\s+nodes?$/i);
+            const info = getBogyoTableInfo();
+            const dataReady = !!(info && info.rows.some(row => {
+                const text = normalizeText(row.textContent);
+                if (!text || /\bloading\b/i.test(text) || /no\s+(data|records)/i.test(text)) return false;
+                if (!expectedStation) return true;
+                const cells = row.querySelectorAll('td');
+                const station = normalizeNodeName(cells[info.stationIndex]?.textContent);
+                return station === normalizeNodeName(expectedStation) || station === normalizeNodeName(targetNode);
+            }));
+            if (!tabSelected || loadingVisible || !dateButton || !nodeButton || !dataReady) {
+                readySince = 0;
+                return null;
+            }
+            if (!readySince) readySince = Date.now();
+            return Date.now() - readySince >= 1500 ? true : null;
+        }, 60000, 150);
+        if (!ready) throw new Error(expectedStation
+            ? 'Node「' + expectedStation + '」選択後のCap Uplift読込完了を確認できませんでした'
+            : 'Cap Upliftの読込完了を確認できませんでした');
+    };
+
     const findBogyoCycleRow = (cycleName) => {
         const info = getBogyoTableInfo();
         if (!info) return null;
         const expectedCycle = normalizeText(cycleName).toUpperCase();
         const expectedDate = normalizeText(targetDate);
-        const expectedStation = normalizeText(targetNode).toUpperCase();
+        const expectedStation = normalizeNodeName(selectedCapSetNode);
+        const baseStation = normalizeNodeName(targetNode);
         const row = info.rows.find(candidate => {
             const cells = candidate.querySelectorAll('td');
+            const station = normalizeNodeName(cells[info.stationIndex]?.textContent);
             return cells[info.dateIndex] && normalizeText(cells[info.dateIndex].textContent) === expectedDate &&
-                cells[info.stationIndex] && normalizeText(cells[info.stationIndex].textContent).toUpperCase() === expectedStation &&
+                cells[info.stationIndex] && (station === expectedStation || station === baseStation) &&
                 cells[info.cycleIndex] && normalizeText(cells[info.cycleIndex].textContent).toUpperCase() === expectedCycle;
         });
         return row ? { ...info, row } : null;
@@ -552,7 +658,7 @@ async function initBogyoCapSetAutomation() {
     };
 
     const findSelectedToken = (value) => Array.from(document.querySelectorAll('[role="group"][aria-label]'))
-        .find(token => normalizeText(token.getAttribute('aria-label')).toUpperCase() === String(value).toUpperCase());
+        .find(token => normalizeNodeName(token.getAttribute('aria-label')) === normalizeNodeName(value));
 
     const findVisibleDropdownChoices = (trigger) => {
         const triggerRect = trigger.getBoundingClientRect();
@@ -578,6 +684,32 @@ async function initBogyoCapSetAutomation() {
         const expected = normalizeText(value).toUpperCase();
         return findVisibleDropdownChoices(trigger)
             .find(element => normalizeText(element.getAttribute('aria-label') || element.textContent).toUpperCase() === expected) || null;
+    };
+
+    const findVisibleNodeChoice = (trigger, value) => {
+        const expected = normalizeNodeName(value);
+        const preferred = expected + '_NON_GROCERY';
+        const choices = findVisibleDropdownChoices(trigger);
+        return choices.find(element =>
+            normalizeNodeName(element.getAttribute('aria-label') || element.textContent) === preferred
+        ) || choices.find(element =>
+            normalizeNodeName(element.getAttribute('aria-label') || element.textContent) === expected
+        ) || null;
+    };
+
+    const clearCapSetNodeTokens = async () => {
+        const stationPattern = /^[A-Z0-9]{3,8}(?:_(?:NON_)?GROCERY)?$/;
+        const tokens = Array.from(document.querySelectorAll('[role="group"][aria-label]'))
+            .filter(token => isVisible(token))
+            .filter(token => stationPattern.test(normalizeNodeName(token.getAttribute('aria-label'))));
+        for (const token of tokens) {
+            const label = normalizeNodeName(token.getAttribute('aria-label'));
+            const dismissButton = token.querySelector('button, [role="button"]');
+            if (!dismissButton) continue;
+            clickLikeUser(dismissButton);
+            await waitFor(() => findSelectedToken(label) ? null : true, 5000);
+            await sleep(300);
+        }
     };
 
     const normalizeBogyoReasonText = (value) => {
@@ -751,7 +883,7 @@ async function initBogyoCapSetAutomation() {
         dialog.appendChild(title);
 
         const summary = document.createElement('p');
-        summary.textContent = 'OFD Date: ' + targetDate + ' / Node: ' + targetNode;
+        summary.textContent = 'OFD Date: ' + targetDate + ' / Node: ' + selectedCapSetNode;
         dialog.appendChild(summary);
 
         const guide = document.createElement('p');
@@ -966,6 +1098,19 @@ async function initBogyoCapSetAutomation() {
 
         await sleep(500);
 
+        const capUpliftTab = await waitFor(() =>
+            document.querySelector('button[data-testid="CAP_UPLIFT"]') || findTextControl('Cap Uplift'), 10000);
+        if (!capUpliftTab) throw new Error('Cap Upliftタブが見つかりません');
+        if (capUpliftTab.getAttribute('aria-selected') !== 'true') clickLikeUser(capUpliftTab);
+        const capUpliftSelected = await waitFor(() => {
+            const current = document.querySelector('button[data-testid="CAP_UPLIFT"]') || findTextControl('Cap Uplift');
+            return current && current.getAttribute('aria-selected') === 'true' ? current : null;
+        }, 10000);
+        if (!capUpliftSelected) throw new Error('Cap Upliftタブへ切り替えられませんでした');
+        setBogyoStatus('Cap Uplift読込待ち…');
+        await waitForCapSetUpliftReady();
+        console.info('[SchedulingUI] Cap Upliftの読込完了を確認しました');
+
         const visibleInputs = await waitFor(() => {
             const dateButton = findVisibleButtonByText(/^select\s+ofd\s+dates?$/i);
             const nodeButton = findVisibleButtonByText(/^select\s+nodes?$/i);
@@ -999,28 +1144,29 @@ async function initBogyoCapSetAutomation() {
             await sleep(300);
         }
 
+        setBogyoStatus('OFD Date選択後のCap Uplift読込待ち…');
+        await waitForCapSetUpliftReady();
+
+        await clearCapSetNodeTokens();
         const nodeButton = await waitFor(() => findInteractableButtonByText(/^select\s+nodes?$/i), 10000);
         if (!nodeButton) throw new Error('Nodeボタンがクリック可能な状態になりませんでした');
 
-        if (!findSelectedToken(targetNode)) {
-            console.info('[SchedulingUI] Nodeボタンをクリックします');
-            clickLikeUser(nodeButton);
-            const nodeDropdownOpen = await waitFor(() => nodeButton.getAttribute('aria-expanded') === 'true', 5000);
-            if (!nodeDropdownOpen) throw new Error('Nodeのドロップダウンが開きませんでした');
-            console.info('[SchedulingUI] Nodeドロップダウンの表示を確認しました');
+        console.info('[SchedulingUI] Nodeボタンをクリックします');
+        clickLikeUser(nodeButton);
+        const nodeDropdownOpen = await waitFor(() => nodeButton.getAttribute('aria-expanded') === 'true', 5000);
+        if (!nodeDropdownOpen) throw new Error('Nodeのドロップダウンが開きませんでした');
+        console.info('[SchedulingUI] Nodeドロップダウンの表示を確認しました');
 
-            const nodeOptionVisible = await waitFor(() => findVisibleDropdownChoice(nodeButton, targetNode), 10000);
-            if (!nodeOptionVisible) throw new Error('NodeのドロップダウンにNode（' + targetNode + '）が表示されませんでした');
-            console.info('[SchedulingUI] Node候補の表示を確認しました:', targetNode);
-            await sleep(300);
-
-            const nodeOption = findVisibleDropdownChoice(nodeButton, targetNode);
-            if (!nodeOption) throw new Error('表示されたNode（' + targetNode + '）を取得できませんでした');
-            clickLikeUser(nodeOption);
-            console.info('[SchedulingUI] Node候補をクリックしました:', targetNode);
-            const nodeSelected = await waitFor(() => findSelectedToken(targetNode), 8000);
-            if (!nodeSelected) throw new Error('Node（' + targetNode + '）を選択できませんでした');
-        }
+        let nodeOption = await waitFor(() => findVisibleNodeChoice(nodeButton, targetNode), 10000);
+        if (!nodeOption) throw new Error('NodeのドロップダウンにNode（' + targetNode + ' / ' + targetNode + '_NON_GROCERY）が表示されませんでした');
+        await sleep(800);
+        nodeOption = findVisibleNodeChoice(nodeButton, targetNode);
+        if (!nodeOption) throw new Error('Node候補の読込完了後に対象Stationを確認できませんでした');
+        selectedCapSetNode = normalizeNodeName(nodeOption.getAttribute('aria-label') || nodeOption.textContent) || targetNode;
+        clickLikeUser(nodeOption);
+        console.info('[SchedulingUI] Node候補をクリックしました:', selectedCapSetNode);
+        const nodeSelected = await waitFor(() => findSelectedToken(selectedCapSetNode), 8000);
+        if (!nodeSelected) throw new Error('Node（' + selectedCapSetNode + '）を選択できませんでした');
 
         await sleep(300);
         const closeNodeButton = await waitFor(() => findInteractableButtonByText(/^select\s+nodes?$/i), 5000);
@@ -1037,14 +1183,9 @@ async function initBogyoCapSetAutomation() {
             console.info('[SchedulingUI] Nodeドロップダウンを閉じました');
         }
 
-        const capUpliftTab = await waitFor(() => findTextControl('Cap Uplift'), 10000);
-        if (!capUpliftTab) throw new Error('Cap Upliftタブが見つかりません');
-        console.info('[SchedulingUI] 日付とNodeの選択後にCap Upliftタブを開きます');
-        clickLikeUser(capUpliftTab);
-        setBogyoStatus('Cap Uplift表示待ち…');
-        const capUpliftTableVisible = await waitFor(() => getBogyoTableInfo(), 30000);
-        if (!capUpliftTableVisible) throw new Error('Cap Upliftの表が表示されませんでした');
-        console.info('[SchedulingUI] Cap Upliftの表表示を確認しました');
+        setBogyoStatus('Node選択後のCap Uplift読込待ち…');
+        await waitForCapSetUpliftReady(selectedCapSetNode);
+        console.info('[SchedulingUI] 選択NodeのCap Uplift読込完了を確認しました:', selectedCapSetNode);
 
         const capCycleOrder = ['SSD_1', 'SSD_1_B', 'SSD_2', 'SSD_3', 'SSD_3_B', 'SSD_4'];
         const targetCycles = capCycleOrder.filter(cycle => {
@@ -1746,7 +1887,7 @@ function newFunction() {
             return Math.min(v, max);
         };
 
-        const calculateCycleSoft = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers) => {
+        const calculateCycleSoftBeforeGrocery = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers) => {
             const cvpFixedMode = CVP_FIXED_OVERRIDE_KEYS.every(k => overrides && overrides[k] !== undefined);
             const cvpCycleEnabled = overrides && overrides.__cvpCycleEnabled
                 ? overrides.__cvpCycleEnabled
@@ -1878,6 +2019,17 @@ function newFunction() {
             return applySoftAdjustment(applyPctForSSD(sk, baseSoft, pct), softAdjust);
         };
 
+        // Grocery対応Nodeでは、Cycle別Glossary Volを最終Softから分離する。
+        const calculateCycleSoft = (sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers) => {
+            const soft = calculateCycleSoftBeforeGrocery(
+                sk, baseValue, buffer, multiplier, pct, overrides, subtract, softAdjust, ssdData, allMultipliers
+            );
+            const node = getStationCodeFromSelectorTitle();
+            if (!hasBogyoGroceryNode(node)) return soft;
+            const grocerySoft = Number(getGrocerySoftValues()[sk]) || 0;
+            return Math.max(0, soft - grocerySoft);
+        };
+
         // === ストレージ ===
         const getStorage = (key, defaultVal) => {
             try {
@@ -1894,6 +2046,19 @@ function newFunction() {
         const setStorage = (key, val) => localStorage.setItem(key, typeof val === 'object' ? JSON.stringify(val) : String(val));
 
         const BOGYO_SPR_CACHE_KEY = 'dsp-bogyo-spr-cache';
+        const BOGYO_GROCERY_NODES_KEY = 'dsp-bogyo-grocery-nodes';
+        const getBogyoGroceryNodes = () => getStorage(BOGYO_GROCERY_NODES_KEY, {});
+        const hasBogyoGroceryNode = (node) => !!getBogyoGroceryNodes()[String(node || '').toUpperCase()];
+        const saveBogyoGroceryNode = (node, enabled) => {
+            const key = String(node || '').toUpperCase();
+            if (!key) return false;
+            const nodes = getBogyoGroceryNodes();
+            const previous = nodes[key] === true;
+            if (enabled) nodes[key] = true;
+            else delete nodes[key];
+            setStorage(BOGYO_GROCERY_NODES_KEY, nodes);
+            return previous !== !!enabled;
+        };
         const getBogyoSprApplyEnabled = () => getStorage('dsp-bogyo-spr-apply-enabled', true);
         const saveBogyoSprApplyEnabled = (value) => setStorage('dsp-bogyo-spr-apply-enabled', !!value);
         const getBogyoSprCache = () => getStorage(BOGYO_SPR_CACHE_KEY, {});
@@ -2034,6 +2199,17 @@ function newFunction() {
         // Block数の集計基準（必須 / 受諾）
         const getSprCalcBasis = () => (getStorage('dsp-spr-calc-basis', 'required') === 'accepted' ? 'accepted' : 'required');
         const saveSprCalcBasis = (v) => setStorage('dsp-spr-calc-basis', v === 'accepted' ? 'accepted' : 'required');
+        // Adjust SPRの算出元（算出ロジックへの接続は次段階で実装）
+        const getAdjustSprMethod = () => (getStorage('dsp-adjust-spr-method', 'length') === 'bogyo' ? 'bogyo' : 'length');
+        const saveAdjustSprMethod = (v) => setStorage('dsp-adjust-spr-method', v === 'bogyo' ? 'bogyo' : 'length');
+        const getBlockServiceView = () => {
+            const value = getStorage('dsp-block-service-view', 'all');
+            return ['all', 'van', 'car', 'dsp'].includes(value) ? value : 'all';
+        };
+        const saveBlockServiceView = (value) => setStorage(
+            'dsp-block-service-view',
+            ['van', 'car', 'dsp'].includes(value) ? value : 'all'
+        );
         // 開始時刻別の必須 adjust（行ごとの ±台数 / SPR算出パネルのBlock数にのみ反映）
         const TIME_REQ_ADJUST_LIMIT = 999;
         const lenKeyOf = (td) => (td.blockLength === '' || td.blockLength === undefined || td.blockLength === null)
@@ -2267,6 +2443,23 @@ function newFunction() {
             return out;
         };
         const saveCvpVol = (v) => setStorage(getModeStorageKey('dsp-cvp-vol', 'dsp-ssdf-cvp-vol'), v);
+        // 設定値シート31〜36行目のGlossary VolをGrocery Softとして保持する。
+        const getGrocerySoftDefaults = () => {
+            const defaults = {};
+            getActivePrimaryCycleKeys().forEach(k => { defaults[k] = 0; });
+            return defaults;
+        };
+        const getGrocerySoftValues = () => {
+            const defaults = getGrocerySoftDefaults();
+            const stored = getStorage(getModeStorageKey('dsp-grocery-soft', 'dsp-ssdf-grocery-soft'), defaults);
+            const out = {};
+            getActivePrimaryCycleKeys().forEach(k => {
+                const value = Number(stored && stored[k]);
+                out[k] = Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+            });
+            return out;
+        };
+        const saveGrocerySoftValues = (v) => setStorage(getModeStorageKey('dsp-grocery-soft', 'dsp-ssdf-grocery-soft'), v);
         // ActSPRシートのSPR列（J列相当）の値
         const getActSprTotal = () => {
             const defaults = {};
@@ -3134,9 +3327,11 @@ function newFunction() {
             const overrides = getEffectiveC1C3Overrides();
             const pct = getSoftPct();
             const hardPct = getHardPct();
+            const grocerySoftValues = getGrocerySoftValues();
             const subtract = true;
 
             let totalReq = 0, totalAcc = 0, totalSoft = 0, totalHard = 0;
+            let totalGrocerySoft = 0, totalGroceryHard = 0;
 
             for (let ci = 0; ci < getActiveCycleKeys().length; ci++) {
                 const sk = getActiveCycleKeys()[ci];
@@ -3147,30 +3342,42 @@ function newFunction() {
                 const baseAcc = getBaseAccepted(sk, d, overrides);
                 const soft = calculateCycleSoft(sk, baseAcc, adj, m, pct, overrides, subtract, softAdj, currentSSDData, multipliers);
                 const hard = Math.round(soft * (1 + hardPct / 100));
+                const grocerySoft = Number(grocerySoftValues[sk]) || 0;
+                const groceryHard = Math.round(grocerySoft * (1 + hardPct / 100));
 
                 const accEl = document.getElementById('cell-acc-' + sk);
                 const softEl = document.getElementById('cell-soft-' + sk);
                 const hardEl = document.getElementById('cell-hard-' + sk);
+                const grocerySoftEl = document.getElementById('cell-grocery-soft-' + sk);
+                const groceryHardEl = document.getElementById('cell-grocery-hard-' + sk);
 
                 if (accEl) accEl.innerHTML = (sk === 'SSD_C1' || sk === 'SSD_C3') ? '-' : d.accepted + formatAdjustment(adj);
                 if (softEl) softEl.textContent = soft;
                 if (hardEl) hardEl.textContent = hard;
+                if (grocerySoftEl) grocerySoftEl.textContent = grocerySoft;
+                if (groceryHardEl) groceryHardEl.textContent = groceryHard;
 
                 totalReq += d.required;
                 totalAcc += d.accepted;
                 totalSoft += soft;
                 totalHard += hard;
+                totalGrocerySoft += grocerySoft;
+                totalGroceryHard += groceryHard;
             }
 
             const totalReqEl = document.getElementById('total-req');
             const totalAccEl = document.getElementById('total-acc');
             const totalSoftEl = document.getElementById('total-soft');
             const totalHardEl = document.getElementById('total-hard');
+            const totalGrocerySoftEl = document.getElementById('total-grocery-soft');
+            const totalGroceryHardEl = document.getElementById('total-grocery-hard');
 
             if (totalReqEl) totalReqEl.textContent = totalReq;
             if (totalAccEl) totalAccEl.textContent = totalAcc;
             if (totalSoftEl) totalSoftEl.textContent = totalSoft;
             if (totalHardEl) totalHardEl.textContent = totalHard;
+            if (totalGrocerySoftEl) totalGrocerySoftEl.textContent = totalGrocerySoft;
+            if (totalGroceryHardEl) totalGroceryHardEl.textContent = totalGroceryHard;
 
             const softTotals = calcSoftTotals();
             const softReqEl = document.getElementById('summary-soft-req');
@@ -4346,6 +4553,81 @@ function newFunction() {
             return { keys, lengths, map };
         };
 
+        // Block数テーブル表示用のCycle × Service Type × Length内訳。
+        // 表示対象はVan / Car / DSPだけで、Cycle合計はbuildBlockMatrix側を使う。
+        const buildBogyoServiceBlockMatrix = (basis) => {
+            const keys = getActivePrimaryCycleKeys();
+            const map = {};
+            keys.forEach(k => { map[k] = { van: {}, car: {}, dsp: {} }; });
+
+            const matrixRows = (currentBlockDataList || []).concat(currentBsAdjustDataList || []);
+            matrixRows.forEach(td => {
+                const cycle = td.ssdGroup;
+                const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                if (!cycle || !map[cycle] || !serviceKey) return;
+                const lengthKey = lenKeyOf(td);
+                const blocks = basis === 'accepted' ? (Number(td.accepted) || 0) : (Number(td.required) || 0);
+                map[cycle][serviceKey][lengthKey] = (map[cycle][serviceKey][lengthKey] || 0) + blocks;
+            });
+            return { keys, map };
+        };
+
+        // Cycle × Service Type の稼働時間（Block数 × Length）。
+        // Van / Car / DSP以外はBOGYO Adjust SPRの分母・分子から除外する。
+        const buildBogyoServiceHourMatrix = (basis, useAdjust) => {
+            const keys = getActivePrimaryCycleKeys();
+            const map = {};
+            keys.forEach(k => { map[k] = { van: 0, car: 0, dsp: 0 }; });
+
+            const matrixRows = (currentBlockDataList || []).concat(currentBsAdjustDataList || []);
+            matrixRows.forEach(td => {
+                const cycle = td.ssdGroup;
+                const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                const length = Number(td.blockLength);
+                if (!cycle || !map[cycle] || !serviceKey || !Number.isFinite(length) || length <= 0) return;
+                const blocks = basis === 'accepted' ? (Number(td.accepted) || 0) : (Number(td.required) || 0);
+                map[cycle][serviceKey] += blocks * length;
+            });
+
+            if (useAdjust && basis === 'required') {
+                const adjust = getTimeReqAdjust();
+                const adjustRows = getAdjustTimeDataList();
+                const adjKeyMap = buildTimeAdjKeyMap(adjustRows);
+                adjustRows.forEach(td => {
+                    const cycle = td.ssdGroup;
+                    const serviceKey = getBogyoSprServiceKey(td.serviceType);
+                    const length = Number(td.blockLength);
+                    if (!cycle || !map[cycle] || !serviceKey || !Number.isFinite(length) || length <= 0) return;
+                    const required = Number(td.required) || 0;
+                    const adjusted = Math.max(0, required + normalizeTimeAdjDelta(adjust[adjKeyMap.get(td)]));
+                    map[cycle][serviceKey] += (adjusted - required) * length;
+                    if (map[cycle][serviceKey] < 0) map[cycle][serviceKey] = 0;
+                });
+            }
+            return { keys, map };
+        };
+
+        const computeBogyoAdjustSpr = (cycle, serviceHours, fallbackSpr) => {
+            const cycleSpr = getCurrentBogyoSprValues()[cycle] || {};
+            const hasBogyoSpr = ['van', 'car', 'dsp'].some(serviceKey => {
+                const raw = cycleSpr[serviceKey];
+                return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw));
+            });
+            if (!hasBogyoSpr) return 0;
+
+            let totalHours = 0;
+            let weightedSpr = 0;
+            ['van', 'car', 'dsp'].forEach(serviceKey => {
+                const hours = Number(serviceHours?.[serviceKey]) || 0;
+                if (hours <= 0) return;
+                const bogyoSpr = Number(cycleSpr[serviceKey]);
+                const spr = Number.isFinite(bogyoSpr) ? bogyoSpr : fallbackSpr;
+                totalHours += hours;
+                weightedSpr += hours * spr;
+            });
+            return totalHours > 0 ? Math.round((weightedSpr / totalHours) * 10) / 10 : 0;
+        };
+
         // === adjust Vol Gap 計算（純関数 / 検証用に自己完結）===
         const computeAdjGapRow = (blocksByLen, sprByLen, lengths, cvp) => {
             let blocks = 0, vol = 0;
@@ -4373,9 +4655,13 @@ function newFunction() {
                 : document.getElementById('dsp-spr-calc-panel');
 
             const basis = getSprCalcBasis();
+            const adjustSprMethod = getAdjustSprMethod();
             const { keys, lengths, map } = buildBlockMatrix(basis);
+            const bogyoServiceBlocks = buildBogyoServiceBlockMatrix(basis);
             // adjust 反映後のBlock数（lengths は base と同じ構成になる）
             const adjMatrix = buildBlockMatrix(basis, true);
+            const bogyoServiceHours = buildBogyoServiceHourMatrix(basis, false);
+            const adjustedBogyoServiceHours = buildBogyoServiceHourMatrix(basis, true);
 
             if (lengths.length === 0) {
                 body.innerHTML = '<div style="font-size:11px;color:#999;padding:10px 2px;">データなし</div>';
@@ -4385,12 +4671,12 @@ function newFunction() {
 
             const sprMap = getSprCalcLenSpr();
 
-            const cols = 'display:grid;grid-template-columns:' + NAME_W + 'px ' + SUM_W + 'px repeat(' + lengths.length + ',' + LEN_W + 'px);gap:1px;';
             const cellBase = 'padding:3px 3px;font-size:10px;text-align:right;box-sizing:border-box;';
             const nameCell = cellBase + 'text-align:left;background:#e3f2fd;font-weight:bold;color:#1565C0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
             const gridWidth = Math.max(
                 NAME_W + SUM_W + lengths.length * (LEN_W + 1) + 1,
                 NAME_W + SUM_W + 4 * GAP_W + ADJ_W + 6);
+            const cols = 'display:grid;width:' + gridWidth + 'px;grid-template-columns:' + NAME_W + 'px ' + SUM_W + 'px repeat(' + lengths.length + ',minmax(' + LEN_W + 'px,1fr));gap:1px;';
             const actSprCols = 'display:grid;width:' + gridWidth + 'px;grid-template-columns:' + NAME_W + 'px repeat(' + lengths.length + ',minmax(' + LEN_W + 'px,1fr));gap:1px;';
             const lengthHeader = (bg) => lengths.map(l => '<span style="' + cellBase + 'background:' + bg + ';color:#555;text-align:center;">' + (l === '-' ? '-' : l + 'h') + '</span>').join('');
             const totalRow = (label, sumText, cellTexts) => '<div style="' + cols + 'margin-top:2px;border-top:2px solid #eee;">' +
@@ -4399,6 +4685,10 @@ function newFunction() {
                 cellTexts.map(t => '<span style="' + cellBase + 'font-weight:bold;color:#666;background:#fffde7;">' + t + '</span>').join('') +
                 '</div>';
             const formatSigned1 = (v) => (v > 0 ? '+' : '') + v.toFixed(1);
+            const formatHours = (value) => {
+                const n = Number(value) || 0;
+                return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+            };
             const sectionHeader = (title, rightHtml, first) => '<div style="' +
                 (first ? '' : 'margin-top:12px;padding-top:6px;border-top:2px solid #e0f2f1;') +
                 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">' +
@@ -4450,61 +4740,76 @@ function newFunction() {
 
             let html = '<div style="width:' + gridWidth + 'px;">';
 
-            // ---- SPR設定（Cycle × Length）----
-            html += sectionHeader('Act SPR',
-                    '<button id="sprcalc-clear" style="padding:1px 6px;box-sizing:border-box;line-height:1.2;background:#fff;border:1px solid #ccc;border-radius:3px;font-size:9px;font-weight:bold;color:#666;cursor:pointer;white-space:nowrap;">クリア</button>',
-                    true);
-                html += '<div style="' + actSprCols + 'font-weight:bold;">' +
-                    '<span></span>' +
-                    lengthHeader('#fbe9e7') +
-                    '</div>';
+            // ---- SPR設定（Cycle × Length）: Block数の直下へ挿入 ----
+            let actSprHtml = sectionHeader('Act SPR',
+                '<button id="sprcalc-clear" style="padding:1px 6px;box-sizing:border-box;line-height:1.2;background:#fff;border:1px solid #ccc;border-radius:3px;font-size:9px;font-weight:bold;color:#666;cursor:pointer;white-space:nowrap;">クリア</button>',
+                false);
+            actSprHtml += '<div style="' + actSprCols + 'font-weight:bold;">' +
+                '<span></span>' +
+                lengthHeader('#eeeeee') +
+                '</div>';
 
-                keys.forEach(k => {
-                    const sprRow = sprMap[k] || {};
-                    html += '<div style="' + actSprCols + 'align-items:center;">' +
-                        '<span style="' + nameCell + '">' + escapeHtml(ssdLabel(k)) + '</span>' +
-                        lengths.map(l => '<input type="number" class="sprcalc-spr-cell" data-k="' + k + '" data-l="' + escapeHtml(l) + '"' +
-                        ' value="' + (sprRow[l] !== undefined ? sprRow[l] : '') + '" step="0.1" min="0" max="9999" placeholder="-"' +
-                        ' style="display:block;width:100%;min-width:0;max-width:100%;height:20px;margin:0;padding:1px 3px;border:none;border-radius:0;box-shadow:none;background:#fffaf7;text-align:right;font-size:10px;font-weight:bold;color:#E64A19;box-sizing:border-box;vertical-align:top;" />').join('') +
-                        '</div>';
-                });
+            keys.forEach(k => {
+                const sprRow = sprMap[k] || {};
+                actSprHtml += '<div style="' + actSprCols + 'align-items:center;">' +
+                    '<span style="' + nameCell + '">' + escapeHtml(ssdLabel(k)) + '</span>' +
+                    lengths.map(l => '<input type="number" class="sprcalc-spr-cell" data-k="' + k + '" data-l="' + escapeHtml(l) + '"' +
+                    ' value="' + (sprRow[l] !== undefined ? sprRow[l] : '') + '" step="0.1" min="0" max="9999" placeholder="-"' +
+                    ' style="display:block;width:100%;min-width:0;max-width:100%;height:20px;margin:0;padding:1px 3px;border:none;border-radius:0;box-shadow:none;background:#fffaf7;text-align:right;font-size:10px;font-weight:bold;color:#E64A19;box-sizing:border-box;vertical-align:top;" />').join('') +
+                    '</div>';
+            });
 
             // ---- Volume / CVP Vol / Vol Gap ----
             const cvpVol = getCvpVol();
             const applyOn = getSprCalcApply();
             const offCycleSpr = getSSDMultipliers();
+            const sprBackup = getSprCalcMultBackup();
+            const getFallbackCycleSpr = (cycleKey) => {
+                const backupValue = Number(sprBackup[cycleKey]);
+                if (applyOn && Number.isFinite(backupValue)) return backupValue;
+                return Number(offCycleSpr[cycleKey]) || 0;
+            };
             const getVolumeSprRow = (cycleKey) => {
-                if (applyOn) return sprMap[cycleKey] || {};
+                if (applyOn && adjustSprMethod === 'length') return sprMap[cycleKey] || {};
                 const cycleSpr = Number(offCycleSpr[cycleKey]) || 0;
                 const row = {};
                 lengths.forEach(length => { row[length] = cycleSpr; });
                 return row;
             };
+            const computeCycleGap = (cycleKey, blocksByLen, serviceHoursByType, cvp) => {
+                if (applyOn && adjustSprMethod === 'bogyo') {
+                    const fallbackSpr = getFallbackCycleSpr(cycleKey);
+                    const bogyoSpr = computeBogyoAdjustSpr(cycleKey, serviceHoursByType, fallbackSpr);
+                    const row = {};
+                    lengths.forEach(length => { row[length] = bogyoSpr; });
+                    return computeAdjGapRow(blocksByLen, row, lengths, cvp);
+                }
+                return computeAdjGapRow(blocksByLen, getVolumeSprRow(cycleKey), lengths, cvp);
+            };
             const gapCols = 'display:grid;width:' + gridWidth + 'px;grid-template-columns:' + NAME_W + 'px minmax(' + SUM_W + 'px,1fr) repeat(4,minmax(' + GAP_W + 'px,1fr)) minmax(' + ADJ_W + 'px,1fr);gap:1px;';
+            const gapHeaderCell = cellBase + 'display:flex;align-items:center;justify-content:flex-end;text-align:right;';
 
-            html += sectionHeader('Volume / CVP Vol',
-                '<button id="sprcalc-apply-toggle" style="' + sprSmallBtnStyle(applyOn) + 'padding:2px 6px;box-sizing:border-box;line-height:1.2;">Adjust SPR反映 ' + (applyOn ? 'ON' : 'OFF') + '</button>',
-                false);
+            html += sectionHeader('Volume / CVP Vol', '', true);
             html += '<div style="' + gapCols + 'font-weight:bold;">' +
                 '<span></span>' +
-                '<span style="' + cellBase + 'background:#fff59d;color:#333;">' + (applyOn ? 'Adjust SPR' : 'SPR') + '</span>' +
-                '<span style="' + cellBase + 'background:#fbe9e7;color:#555;">Volume</span>' +
-                '<span style="' + cellBase + 'background:#fbe9e7;color:#555;">CVP Vol</span>' +
-                '<span style="' + cellBase + 'background:#fbe9e7;color:#555;">Vol Gap</span>' +
-                '<span style="' + cellBase + 'background:#fbe9e7;color:#555;">Gap/SPR</span>' +
-                '<span style="' + cellBase + 'display:flex;align-items:center;justify-content:flex-end;text-align:right;background:#fbe9e7;color:#555;white-space:normal;line-height:1.1;">adjust Vol Gap</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#333;">' + (applyOn ? 'Adjust SPR' : 'SPR') + '</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;">Volume</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;">CVP Vol</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;">Vol Gap</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;">Gap/SPR</span>' +
+                '<span style="' + gapHeaderCell + 'background:#eeeeee;color:#555;white-space:normal;line-height:1.1;">adjust Vol Gap</span>' +
                 '</div>';
 
-            let volumeGrand = 0, cvpVolGrand = 0, adjVolumeGrand = 0;
+            let volumeGrand = 0, cvpVolGrand = 0, adjVolumeGrand = 0, adjustSprBlocksGrand = 0;
 
             keys.forEach(k => {
                 const cvp = cvpVol[k] || 0;
-                const volumeSprRow = getVolumeSprRow(k);
-                const base = computeAdjGapRow(map[k] || {}, volumeSprRow, lengths, cvp);
+                const base = computeCycleGap(k, map[k] || {}, bogyoServiceHours.map[k] || {}, cvp);
                 const spr = base.spr;
                 const volume = base.volume;
                 const gap = base.gap;
-                const adj = computeAdjGapRow(adjMatrix.map[k] || {}, volumeSprRow, lengths, cvp);
+                const adj = computeCycleGap(k, adjMatrix.map[k] || {}, adjustedBogyoServiceHours.map[k] || {}, cvp);
+                if (!(applyOn && adjustSprMethod === 'bogyo') || spr > 0) adjustSprBlocksGrand += base.blocks;
                 volumeGrand += volume;
                 cvpVolGrand += cvp;
                 adjVolumeGrand += adj.volume;
@@ -4522,56 +4827,89 @@ function newFunction() {
 
             const gapGrand = volumeGrand - cvpVolGrand;
             const adjGapGrand = adjVolumeGrand - cvpVolGrand;
+            const grandAdjustSpr = adjustSprBlocksGrand > 0 ? volumeGrand / adjustSprBlocksGrand : 0;
             html += '<div style="' + gapCols + 'margin-top:2px;border-top:2px solid #eee;">' +
                 '<span style="' + cellBase + 'text-align:left;font-weight:bold;color:#333;">合計</span>' +
-                '<span style="' + cellBase + 'background:#fffde7;">' + (blockGrandTotal > 0 ? (volumeGrand / blockGrandTotal).toFixed(1) : '-') + '</span>' +
+                '<span style="' + cellBase + 'background:#fffde7;">' + (grandAdjustSpr > 0 ? grandAdjustSpr.toFixed(1) : '-') + '</span>' +
                 '<span style="' + cellBase + 'font-weight:bold;color:#333;background:#fffde7;">' + volumeGrand + '</span>' +
                 '<span style="' + cellBase + 'font-weight:bold;color:#333;background:#fffde7;">' + (cvpVolGrand > 0 ? cvpVolGrand : '-') + '</span>' +
                 '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 ? (gapGrand > 0 ? '+' + gapGrand : gapGrand) : '-') + '</span>' +
-                '<span style="' + cellBase + 'background:#fffde7;color:' + (cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 && volumeGrand > 0 && blockGrandTotal > 0 ? formatSigned1(gapGrand / (volumeGrand / blockGrandTotal)) : '-') + '</span>' +
+                '<span style="' + cellBase + 'background:#fffde7;color:' + (cvpVolGrand > 0 ? (gapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 && grandAdjustSpr > 0 ? formatSigned1(gapGrand / grandAdjustSpr) : '-') + '</span>' +
                 '<span style="' + cellBase + 'font-weight:bold;background:#fffde7;color:' + (cvpVolGrand > 0 ? (adjGapGrand < 0 ? '#c62828' : '#2e7d32') : '#bbb') + ';">' + (cvpVolGrand > 0 ? (adjGapGrand > 0 ? '+' + adjGapGrand : adjGapGrand) : '-') + '</span>' +
                 '</div>';
 
             // ---- Block数 ----
-            html += sectionHeader('Block数');
+            const hasDspBlockService = (currentBlockDataList || []).concat(currentBsAdjustDataList || [])
+                .some(td => getBogyoSprServiceKey(td.serviceType) === 'dsp');
+            const savedBlockServiceView = getBlockServiceView();
+            const blockServiceView = savedBlockServiceView === 'dsp' && !hasDspBlockService ? 'all' : savedBlockServiceView;
+            const blockViewDefs = [
+                { key: 'all', label: '合計', color: '#2E7D32', bg: '#E8F5E9' },
+                { key: 'van', label: 'Van', color: '#1565C0', bg: '#E3F2FD' },
+                { key: 'car', label: 'Car', color: '#EF6C00', bg: '#FFF3E0' },
+                ...(hasDspBlockService ? [{ key: 'dsp', label: 'DSP', color: '#2E7D32', bg: '#E8F5E9' }] : [])
+            ];
+            const activeBlockView = blockViewDefs.find(def => def.key === blockServiceView) || blockViewDefs[0];
+            const blockViewButtons = blockViewDefs.map(def =>
+                '<button type="button" class="sprcalc-block-view" data-view="' + def.key + '" style="' +
+                sprSmallBtnStyle(def.key === blockServiceView) + 'padding:1px 6px;box-sizing:border-box;line-height:1.2;">' + def.label + '</button>'
+            ).join('');
+            html += sectionHeader('Block数', blockViewButtons);
             html += '<div style="' + cols + 'font-weight:bold;">' +
                 '<span></span>' +
-                '<span style="' + cellBase + 'background:#f5f5f5;color:#333;">計</span>' +
+                '<span style="' + cellBase + 'background:#f5f5f5;color:#333;">時間計</span>' +
                 lengthHeader('#f5f5f5') +
                 '</div>';
 
+            const displayBlockColTotals = {};
+            const displayHourColTotals = {};
+            let displayHourGrandTotal = 0;
             keys.forEach(k => {
-                const row = map[k] || {};
+                const row = blockServiceView === 'all'
+                    ? (map[k] || {})
+                    : ((bogyoServiceBlocks.map[k] || {})[blockServiceView] || {});
+                let rowHours = 0;
+                lengths.forEach(length => {
+                    const blocks = Number(row[length]) || 0;
+                    const lengthHours = Number(length);
+                    const hours = Number.isFinite(lengthHours) && lengthHours > 0 ? blocks * lengthHours : 0;
+                    displayBlockColTotals[length] = (displayBlockColTotals[length] || 0) + blocks;
+                    displayHourColTotals[length] = (displayHourColTotals[length] || 0) + hours;
+                    rowHours += hours;
+                });
+                displayHourGrandTotal += rowHours;
 
                 html += '<div style="' + cols + '">' +
                     '<span style="' + nameCell + '">' + escapeHtml(ssdLabel(k)) + '</span>' +
-                    '<span style="' + cellBase + 'font-weight:bold;color:#333;border:1px solid #eee;">' + (blockRowTotals[k] || 0) + '</span>' +
-                    lengths.map(l => {
-                        const v = row[l] || 0;
-                        return '<span style="' + cellBase + 'background:' + (v > 0 ? '#e8f5e9' : '#fafafa') + ';color:' + (v > 0 ? '#2e7d32' : '#bbb') + ';">' + v + '</span>';
+                    '<span style="' + cellBase + 'font-weight:bold;color:' + activeBlockView.color + ';border:1px solid #eee;">' + formatHours(rowHours) + '</span>' +
+                    lengths.map(length => {
+                        const value = row[length] || 0;
+                        return '<span style="' + cellBase + 'background:' + (value > 0 ? activeBlockView.bg : '#fafafa') + ';color:' + (value > 0 ? activeBlockView.color : '#bbb') + ';">' + value + '</span>';
                     }).join('') +
                     '</div>';
             });
 
-            html += totalRow('合計', String(blockGrandTotal), lengths.map(l => String(blockColTotals[l] || 0)));
+            html += totalRow('合計', formatHours(displayHourGrandTotal), lengths.map(length => String(displayBlockColTotals[length] || 0)));
 
-            // Length別の構成比
+            // 選択中表示のLength別稼働時間構成比
             html += '<div style="' + cols + '">' +
                 '<span style="' + cellBase + 'text-align:left;font-weight:bold;color:#666;">Ratio</span>' +
-                '<span style="' + cellBase + 'color:#666;background:#f5f5f5;">' + (blockGrandTotal > 0 ? '100.0%' : '-') + '</span>' +
-                lengths.map(l => {
-                    const v = blockColTotals[l] || 0;
-                    const ratio = blockGrandTotal > 0 ? (v / blockGrandTotal * 100) : 0;
-                    return '<span style="' + cellBase + 'background:#f5f5f5;color:' + (v > 0 ? '#666' : '#bbb') + ';">' + (blockGrandTotal > 0 ? ratio.toFixed(1) + '%' : '-') + '</span>';
+                '<span style="' + cellBase + 'color:#666;background:#f5f5f5;">' + (displayHourGrandTotal > 0 ? '100.0%' : '-') + '</span>' +
+                lengths.map(length => {
+                    const hours = displayHourColTotals[length] || 0;
+                    const ratio = displayHourGrandTotal > 0 ? (hours / displayHourGrandTotal * 100) : 0;
+                    return '<span style="' + cellBase + 'background:#f5f5f5;color:' + (hours > 0 ? '#666' : '#bbb') + ';">' + (displayHourGrandTotal > 0 ? ratio.toFixed(1) + '%' : '-') + '</span>';
                 }).join('') +
                 '</div>';
+
+            html += actSprHtml;
 
             // ---- Vol（Block数 × SPR）----
             html += sectionHeader('Vol（Block数 × SPR）');
             html += '<div style="' + cols + 'font-weight:bold;">' +
                 '<span></span>' +
-                '<span style="' + cellBase + 'background:#e8eaf6;color:#333;">Vol計</span>' +
-                lengthHeader('#e8eaf6') +
+                '<span style="' + cellBase + 'background:#eeeeee;color:#333;">Vol計</span>' +
+                lengthHeader('#eeeeee') +
                 '</div>';
 
             keys.forEach(k => {
@@ -4599,6 +4937,14 @@ function newFunction() {
                 panelEl.style.width = w + 'px';
                 panelEl.style.minWidth = w + 'px';
             }
+
+            // Block数の表示切り替え（Cycle合計 / Van / Car / DSP）
+            body.querySelectorAll('.sprcalc-block-view').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    saveBlockServiceView(this.getAttribute('data-view'));
+                    renderSprCalcBody(body);
+                });
+            });
 
             // Excelから複数セル貼り付け（TSV）
             const applyPastedTsv = (text, startKey, startLen) => {
@@ -4663,44 +5009,42 @@ function newFunction() {
                 renderSprCalcBody(body);
             });
 
-            body.querySelector('#sprcalc-apply-toggle')?.addEventListener('click', function () {
-                if (getSprCalcApply()) {
-                    // OFF：ON直前の値へ戻す
-                    saveSprCalcApply(false);
-                    restoreMultipliersFromBackup();
-                } else {
-                    // ON：現在値を退避してから反映
-                    saveSprCalcMultBackup(getSSDMultipliers());
-                    saveSprCalcApply(true);
-                }
-                renderSprCalcBody(body);
-            });
-
             applyDerivedSprToMultipliers();
         };
 
-        // 算出SPR（Vol合計 ÷ Block数合計）を左パネルのSPRへ反映（0の行は変更しない）
+        // 選択中の方式（Length / BOGYO）で算出したAdjust SPRを左パネルへ反映（0の行は変更しない）
         const applyDerivedSprToMultipliers = () => {
             if (!getSprCalcApply() || isApplyingDerivedSpr) return;
             isApplyingDerivedSpr = true;
             try {
-                const { keys, lengths, map } = buildBlockMatrix(getSprCalcBasis());
+                const basis = getSprCalcBasis();
+                const adjustSprMethod = getAdjustSprMethod();
+                const { keys, lengths, map } = buildBlockMatrix(basis);
+                const bogyoServiceHours = buildBogyoServiceHourMatrix(basis, false);
                 const sprMap = getSprCalcLenSpr();
                 const mv = getSSDMultipliers();
+                const backup = getSprCalcMultBackup();
                 let changed = false;
 
                 keys.forEach(k => {
-                    const row = map[k] || {};
-                    const sprRow = sprMap[k] || {};
-                    let vol = 0, blocks = 0;
-                    lengths.forEach(l => {
-                        const b = row[l] || 0;
-                        blocks += b;
-                        vol += b * (sprRow[l] || 0);
-                    });
-                    if (blocks <= 0 || vol <= 0) return;
+                    let v = 0;
+                    if (adjustSprMethod === 'bogyo') {
+                        const backupValue = Number(backup[k]);
+                        const fallbackSpr = Number.isFinite(backupValue) ? backupValue : (Number(mv[k]) || 0);
+                        v = computeBogyoAdjustSpr(k, bogyoServiceHours.map[k] || {}, fallbackSpr);
+                    } else {
+                        const row = map[k] || {};
+                        const sprRow = sprMap[k] || {};
+                        let vol = 0, blocks = 0;
+                        lengths.forEach(l => {
+                            const b = row[l] || 0;
+                            blocks += b;
+                            vol += b * (sprRow[l] || 0);
+                        });
+                        if (blocks > 0 && vol > 0) v = Math.round((vol / blocks) * 10) / 10;
+                    }
+                    if (v <= 0) return;
 
-                    const v = Math.round((vol / blocks) * 10) / 10;
                     if (mv[k] !== v) { mv[k] = v; changed = true; }
                     const el = document.getElementById('mult-' + k);
                     if (el) el.value = v.toFixed(1);
@@ -4812,6 +5156,10 @@ function newFunction() {
             const { accepted: totalAccepted, required: totalRequired } = currentTotals;
             const bogyoSprDate = formatYMD(resolveBaseDateFromSelectedTab(getSelectedDateText()));
             const bogyoSprNode = getStationCodeFromSelectorTitle();
+            const showGroceryCaps = hasBogyoGroceryNode(bogyoSprNode);
+            const midGridColumns = showGroceryCaps
+                ? '80px 60px 70px 70px 70px 70px 70px'
+                : '80px 60px 70px 70px 70px';
             const currentBogyoSprValues = getBogyoSprValues(bogyoSprDate, bogyoSprNode);
             const hasStandardParcel = currentTimeDataList.some(td =>
                 String(td.serviceType || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase() === 'standard parcel'
@@ -4845,6 +5193,8 @@ function newFunction() {
             // ---- 中パネル：Cycle別行 ----
             let ssdRowsHtml = '';
             let totalReq = 0, totalAcc = 0, totalSoft = 0, totalHard = 0;
+            const grocerySoftValues = getGrocerySoftValues();
+            let totalGrocerySoft = 0, totalGroceryHard = 0;
 
             for (let ci = 0; ci < getActiveCycleKeys().length; ci++) {
                 const sk = getActiveCycleKeys()[ci];
@@ -4855,29 +5205,45 @@ function newFunction() {
                 const baseAcc = getBaseAccepted(sk, d, overrides);
                 const soft = calculateCycleSoft(sk, baseAcc, adj, m, pct, overrides, subtract, softAdj, currentSSDData, multipliers);
                 const hard = Math.round(soft * (1 + hardPct / 100));
+                const grocerySoft = Number(grocerySoftValues[sk]) || 0;
+                const groceryHard = Math.round(grocerySoft * (1 + hardPct / 100));
 
                 totalReq += d.required;
                 totalAcc += d.accepted;
                 totalSoft += soft;
                 totalHard += hard;
+                totalGrocerySoft += grocerySoft;
+                totalGroceryHard += groceryHard;
 
                 ssdRowsHtml +=
-                    '<div style="display:grid;grid-template-columns:80px 60px 70px 70px 70px;gap:6px;margin:3px 0;padding:8px;background:' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '#f0f8ff' : '#e3f2fd') + ';border-radius:3px;align-items:center;">' +
+                    '<div style="display:grid;grid-template-columns:' + midGridColumns + ';gap:6px;margin:3px 0;padding:8px;background:' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '#f0f8ff' : '#e3f2fd') + ';border-radius:3px;align-items:center;">' +
                     '<span style="font-weight:bold;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(ssdLabel(sk)) + '</span>' +
                     '<span style="color:#FF9800;font-weight:bold;text-align:center;">' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '-' : d.required) + '</span>' +
                     '<span id="cell-acc-' + sk + '" style="color:#4CAF50;font-weight:bold;text-align:center;">' + (sk === 'SSD_C1' || sk === 'SSD_C3' ? '-' : d.accepted + formatAdjustment(adj)) + '</span>' +
                     '<span id="cell-soft-' + sk + '" style="color:#2196F3;font-weight:bold;text-align:center;">' + soft + '</span>' +
+                    (showGroceryCaps
+                        ? '<span id="cell-grocery-soft-' + sk + '" style="color:#00897B;font-weight:bold;text-align:center;">' + grocerySoft + '</span>'
+                        : '') +
                     '<span id="cell-hard-' + sk + '" style="color:#9C27B0;font-weight:bold;text-align:center;">' + hard + '</span>' +
+                    (showGroceryCaps
+                        ? '<span id="cell-grocery-hard-' + sk + '" style="color:#5D4037;font-weight:bold;text-align:center;">' + groceryHard + '</span>'
+                        : '') +
                     '</div>';
             }
 
             ssdRowsHtml +=
-                '<div style="display:grid;grid-template-columns:80px 60px 70px 70px 70px;gap:6px;margin:4px 0 3px;padding:8px;background:#fffde7;border-radius:3px;align-items:center;border-top:2px solid #fff176;">' +
+                '<div style="display:grid;grid-template-columns:' + midGridColumns + ';gap:6px;margin:4px 0 3px;padding:8px;background:#fffde7;border-radius:3px;align-items:center;border-top:2px solid #fff176;">' +
                 '<span style="font-weight:bold;font-size:11px;color:#333;">合計</span>' +
                 '<span id="total-req" style="color:#FF9800;font-weight:bold;text-align:center;">' + totalReq + '</span>' +
                 '<span id="total-acc" style="color:#4CAF50;font-weight:bold;text-align:center;">' + totalAcc + '</span>' +
                 '<span id="total-soft" style="color:#2196F3;font-weight:bold;text-align:center;">' + totalSoft + '</span>' +
+                (showGroceryCaps
+                    ? '<span id="total-grocery-soft" style="color:#00897B;font-weight:bold;text-align:center;">' + totalGrocerySoft + '</span>'
+                    : '') +
                 '<span id="total-hard" style="color:#9C27B0;font-weight:bold;text-align:center;">' + totalHard + '</span>' +
+                (showGroceryCaps
+                    ? '<span id="total-grocery-hard" style="color:#5D4037;font-weight:bold;text-align:center;">' + totalGroceryHard + '</span>'
+                    : '') +
                 '</div>';
 
             // ---- 右パネル：開始時刻別 ----
@@ -5091,7 +5457,7 @@ function newFunction() {
 
             // 中パネル
             const midPanel = document.createElement('div');
-            midPanel.style.cssText = 'width:390px;min-width:390px;padding:6px 8px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
+            midPanel.style.cssText = 'width:' + (showGroceryCaps ? 542 : 390) + 'px;min-width:' + (showGroceryCaps ? 542 : 390) + 'px;padding:6px 8px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
             midPanel.innerHTML =
                 '<div style="background:#e8f5e9;padding:8px 10px;border-radius:5px;margin-bottom:10px;">' +
                 '<div style="display:grid;grid-template-columns:1fr auto;align-items:center;margin:4px 0;">' +
@@ -5110,11 +5476,17 @@ function newFunction() {
                 '<span style="font-size:11px;color:#666;">Soft Gap: <strong id="summary-soft-gap" style="color:' + (softTotals.fromAccepted - softTotals.fromRequired >= 0 ? '#4CAF50' : '#f44336') + ';">' + (softTotals.fromAccepted - softTotals.fromRequired >= 0 ? '+' : '') + (softTotals.fromAccepted - softTotals.fromRequired) + '</strong></span>' +
                 '</div>' +
                 '</div>' +
-                '<div style="display:grid;grid-template-columns:80px 60px 70px 70px 70px;gap:6px;margin-bottom:5px;padding:3px 5px;font-weight:bold;color:#666;font-size:10px;">' +
+                '<div style="display:grid;grid-template-columns:' + midGridColumns + ';gap:6px;margin-bottom:5px;padding:3px 5px;font-weight:bold;color:#666;font-size:10px;">' +
                 '<span>Cycle</span><span style="text-align:center;">必須</span>' +
                 '<span style="text-align:center;">受諾</span>' +
                 '<span style="text-align:center;">Soft<span id="pct-label" style="font-size:9px;color:' + pctLabelColor + ';">' + pctLabelText + '</span></span>' +
+                (showGroceryCaps
+                    ? '<span style="text-align:center;color:#00897B;line-height:1.1;">Grocery<br>Soft</span>'
+                    : '') +
                 '<span style="text-align:center;">Hard</span>' +
+                (showGroceryCaps
+                    ? '<span style="text-align:center;color:#5D4037;line-height:1.1;">Grocery<br>Hard</span>'
+                    : '') +
                 '</div>' +
                 ssdRowsHtml +
                 '<div style="padding-top:10px;border-top:1px solid #ddd;display:flex;gap:6px;">' +
@@ -5193,14 +5565,23 @@ function newFunction() {
             const sprCalcPanel = document.createElement('div');
             sprCalcPanel.id = 'dsp-spr-calc-panel';
             const sprBasis = getSprCalcBasis();
+            const adjustSprMethod = getAdjustSprMethod();
+            const sprCalcApplyOn = getSprCalcApply();
             // width は renderSprCalcBody() が表の幅に合わせて上書きする
             sprCalcPanel.style.cssText = 'width:600px;min-width:600px;padding:0 8px 6px;border-right:2px solid #e3f2fd;max-height:600px;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;';
             sprCalcPanel.innerHTML =
                 '<div style="position:sticky;top:0;z-index:3;display:flex;align-items:center;justify-content:space-between;margin:0 -8px 6px;padding:6px 8px 4px;background:#fff;border-top-left-radius:6px;border-bottom:2px solid #e0f2f1;">' +
+                '<div style="display:flex;align-items:center;gap:8px;">' +
                 '<span style="font-weight:bold;color:#00897B;font-size:13px;">SPR算出</span>' +
+                '<span style="height:14px;border-left:1px solid #ccc;"></span>' +
+                '<span style="font-size:9px;color:#777;white-space:nowrap;">Adjust SPR:</span>' +
+                '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="adjust-spr-method" value="length"' + (adjustSprMethod === 'length' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />Length</label>' +
+                '<label style="font-size:10px;color:#2E7D32;cursor:pointer;white-space:nowrap;"><input type="radio" name="adjust-spr-method" value="bogyo"' + (adjustSprMethod === 'bogyo' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />BOGYO</label>' +
+                '</div>' +
                 '<div style="display:flex;align-items:center;gap:8px;">' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="required"' + (sprBasis === 'required' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />必須</label>' +
                 '<label style="font-size:10px;color:#555;cursor:pointer;white-space:nowrap;"><input type="radio" name="spr-calc-basis" value="accepted"' + (sprBasis === 'accepted' ? ' checked' : '') + ' style="vertical-align:middle;margin:0 2px 0 0;" />受諾</label>' +
+                '<button id="sprcalc-apply-toggle" type="button" style="' + sprSmallBtnStyle(sprCalcApplyOn) + 'padding:2px 6px;box-sizing:border-box;line-height:1.2;white-space:nowrap;">Adjust SPR反映 ' + (sprCalcApplyOn ? 'ON' : 'OFF') + '</button>' +
                 '</div>' +
                 '</div>' +
                 '<div id="spr-calc-body"></div>';
@@ -5220,10 +5601,30 @@ function newFunction() {
                 this.style.background = next ? '#43A047' : '#EF5350';
                 refreshCycleValues();
             });
+            sprCalcPanel.querySelector('#sprcalc-apply-toggle')?.addEventListener('click', function () {
+                if (getSprCalcApply()) {
+                    saveSprCalcApply(false);
+                    restoreMultipliersFromBackup();
+                } else {
+                    saveSprCalcMultBackup(getSSDMultipliers());
+                    saveSprCalcApply(true);
+                }
+                const next = getSprCalcApply();
+                this.textContent = 'Adjust SPR反映 ' + (next ? 'ON' : 'OFF');
+                this.style.cssText = sprSmallBtnStyle(next) + 'padding:2px 6px;box-sizing:border-box;line-height:1.2;white-space:nowrap;';
+                renderSprCalcBody(sprCalcBody);
+            });
             sprCalcPanel.querySelectorAll('input[name="spr-calc-basis"]').forEach(function (radio) {
                 radio.addEventListener('change', function () {
                     if (!this.checked) return;
                     saveSprCalcBasis(this.value);
+                    renderSprCalcBody(sprCalcBody);
+                });
+            });
+            sprCalcPanel.querySelectorAll('input[name="adjust-spr-method"]').forEach(function (radio) {
+                radio.addEventListener('change', function () {
+                    if (!this.checked) return;
+                    saveAdjustSprMethod(this.value);
                     renderSprCalcBody(sprCalcBody);
                 });
             });
@@ -5527,6 +5928,7 @@ function newFunction() {
                 if (isEightSectorMode()) {
                     // 既存6 Sector形式のSPR/CVP値はSSDFへ推測マッピングしない。
                     saveCvpVol(getCvpVolDefaults());
+                    saveGrocerySoftValues(getGrocerySoftDefaults());
                     renderSprCalcBody();
                     applyDerivedSprToMultipliers();
                     if (showAlert) alert('8 Sectorでは既存6 Sector形式のSPR/CVP値を割り当てません。\nSSDF名のActSPRシートだけを反映します。' + actSprMessage + bsSheetMessage);
@@ -5577,6 +5979,7 @@ function newFunction() {
                     ov0['SSD_C3'] = 0;
                     saveC1C3Overrides(ov0);
                     saveCvpVol(getCvpVolDefaults());
+                    saveGrocerySoftValues(getGrocerySoftDefaults());
                     refreshCycleValues();
                     renderSprCalcBody();
                     if (showAlert) alert('該当日付の列が見つかりません（' + md.month + '月' + md.day + '日）。SPR/CVPを0に設定しました。');
@@ -5628,6 +6031,20 @@ function newFunction() {
                     cv[getActivePrimaryCycleKeys()[vi]] = Number.isFinite(vnum) && vnum > 0 ? vnum : 0;
                 }
                 saveCvpVol(cv);
+
+                // 31〜36行目: Glossary Vol → Grocery Soft（Cycle順）
+                var grocerySoft = {};
+                for (var gi = 0; gi < getActivePrimaryCycleKeys().length; gi++) {
+                    var groceryRow = json[30 + gi];
+                    var groceryValue = groceryRow ? groceryRow[colIdx] : null;
+                    var groceryNumber = (groceryValue !== undefined && groceryValue !== null && groceryValue !== '')
+                        ? Math.round(Number(groceryValue))
+                        : 0;
+                    grocerySoft[getActivePrimaryCycleKeys()[gi]] = Number.isFinite(groceryNumber) && groceryNumber > 0
+                        ? groceryNumber
+                        : 0;
+                }
+                saveGrocerySoftValues(grocerySoft);
 
                 refreshCycleValues();
                 renderSprCalcBody();
@@ -5797,6 +6214,7 @@ function newFunction() {
                     if (!result.values || typeof result.values !== 'object') throw new Error('BOGYOのSPRデータを取得できませんでした');
 
                     saveBogyoSprValues(dateValue, nodeCode, result.values);
+                    const groceryVisibilityChanged = saveBogyoGroceryNode(nodeCode, result.hasGroceryNode === true);
                     getActivePrimaryCycleKeys().forEach(cycle => {
                         const cycleValues = result.values[cycle] || {};
                         ['van', 'car', 'dsp'].forEach(type => {
@@ -5805,6 +6223,10 @@ function newFunction() {
                         });
                     });
                     refreshCycleValues();
+                    if (groceryVisibilityChanged) {
+                        lastRenderSignature = '';
+                        calculateAndDisplay();
+                    }
                     button.textContent = '反映完了';
                     console.info('[SchedulingUI] BOGYO SPRを反映しました:', dateValue, nodeCode, result.values);
                     try {
